@@ -1,0 +1,41 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+env/
+
+# Environment variables & secrets (never commit real API keys!)
+.env
+*.env.local
+
+# Confidential UCC Datasets, Reference Files & Databases
+UCC_DATASET/
+UCC DATASET/
+ucc new dataset(gpd and pipe support)/
+*.zip
+reference/
+data/
+uploads/
+exports/
+*.db
+*.sqlite
+*.sqlite3
+*.xlsx
+
+# Frontend / Node
+node_modules/
+frontend/node_modules/
+frontend/dist/
+dist/
+
+# Streamlit / IDE / OS
+.streamlit/secrets.toml
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+.pytest_cache/
