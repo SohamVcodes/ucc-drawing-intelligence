@@ -1681,3 +1681,66 @@ def test_small_markup_opencv_and_feedback_department_isolation(temp_db, tmp_path
     )
     assert ev.approval_status == "Pending Review"
     assert ev.review_required is True
+
+
+def test_fresh_pc_seed_and_excel_fallback_without_templates(tmp_path, monkeypatch):
+    import openpyxl
+    import backend.app.services.excel_service as excel_mod
+    import backend.app.services.seed_service as seed_mod
+    from backend.app.models.db_models import Document, ErrorCategory, ExtractedCandidate, Project
+    from backend.app.services.excel_service import generate_ucc_excel_export
+
+    missing = tmp_path / "does_not_exist.xlsx"
+    monkeypatch.setattr(seed_mod, "PIPE_SUPPORT_TEMPLATE_PATH", missing)
+    monkeypatch.setattr(seed_mod, "GPD_TEMPLATE_PATH", missing)
+    monkeypatch.setattr(excel_mod, "TEMPLATE_PATH", missing)
+    monkeypatch.setattr(excel_mod, "PIPE_SUPPORT_TEMPLATE_PATH", missing)
+    monkeypatch.setattr(excel_mod, "GPD_TEMPLATE_PATH", missing)
+    monkeypatch.setattr(excel_mod, "EXPORT_DIR", tmp_path / "exports")
+
+    db_file = tmp_path / "fresh_pc.db"
+    engine = create_engine(f"sqlite:///{db_file.as_posix()}", connect_args={"check_same_thread": False})
+    TestingSession = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    Base.metadata.create_all(bind=engine)
+    db = TestingSession()
+    try:
+        seed_database(db)
+        assert db.query(ErrorCategory).filter(ErrorCategory.profile_key == "GENERAL").count() == 17
+        assert db.query(ErrorCategory).filter(ErrorCategory.profile_key == "PIPE_SUPPORT").count() == 58
+        assert db.query(ErrorCategory).filter(ErrorCategory.profile_key == "GPD").count() == 41
+
+        proj = Project(project_date="2026-12-16", contract_number="NEW-PC-1", plant_name="Fresh Plant", epod_wo_number="WO-1")
+        db.add(proj)
+        db.flush()
+        doc = Document(project_id=proj.id, file_name="gpd_test.pdf", stored_path="gpd_test.pdf", file_ext="pdf", confirmed_discipline="GPD", tracker_profile="GPD")
+        db.add(doc)
+        db.flush()
+        db.add(
+            ExtractedCandidate(
+                candidate_uid="FRESH-1",
+                project_id=proj.id,
+                document_id=doc.id,
+                page_number=1,
+                engineering_discipline="GPD",
+                profile_key="GPD",
+                drawing_number="3-100",
+                original_comment="Added inches symbol (\")",
+                normalized_interpretation="Add missing inches unit.",
+                error_category_name="Standard Dimensional requirement (REF/TYP/Straddling centerlines/dimension precision)",
+                error_code=5,
+                is_genuine_comment=True,
+                is_actionable_error=True,
+                approval_status="AI Approved",
+                overall_confidence=95.0,
+            )
+        )
+        db.commit()
+
+        hist = generate_ucc_excel_export(db, export_format="gpd", department="GPD", document_ids=[doc.id])
+        wb = openpyxl.load_workbook(hist.file_path)
+        assert "Detailed Error Tracker" in wb.sheetnames
+        assert "Repetitive Error Summary" in wb.sheetnames
+        assert wb["Repetitive Error Summary"].cell(10, 4).value == 1
+    finally:
+        db.close()
+        engine.dispose()

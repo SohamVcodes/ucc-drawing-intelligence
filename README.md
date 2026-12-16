@@ -1,86 +1,84 @@
 # UCC Intelligent Drawing Comments Extraction & Analysis Tool
 
-An enterprise engineering document intelligence platform built for **United Conveyor Corporation (UCC)** to automate the extraction, interpretation, classification, confidence-based auto-approval, human verification, recurring-error analysis, and exact UCC Excel Error Tracker export from engineering drawings (**PDF, PNG, JPG**).
+An enterprise engineering document intelligence platform built for **United Conveyor Corporation (UCC)** to automate the extraction, interpretation, classification, confidence-based auto-approval, human verification, recurring-error reporting, and exact UCC Excel Error Tracker export from engineering drawings (**PDF, PNG, JPG**).
 
-> **Architecture Note:** No AI/ML models are trained or fine-tuned. Multimodal visual understanding uses the official `google-genai` Python SDK (`GEMINI_MODEL` configurable in `.env`) behind a provider-independent `AIProvider` interface ready for offline **Gemma 4 via Ollama**.
+> **Architecture Note:** No AI/ML models are trained or fine-tuned. Multimodal visual understanding uses the official `google-genai` Python SDK (`GEMINI_MODEL` configurable in `.env` or UI Settings) behind a provider-independent `AIProvider` interface ready for offline **Gemma 4 via Ollama**.
 
 ---
 
 ## Key Capabilities
 
-1. **Engineering Drawing Intelligence**:
-   - Automatic discipline detection across **7 UCC engineering groups** (`Electrical Engineering`, `Piping Engineering`, `Pipe Support Engineering`, `Structural & Physical Design`, `System Engineering`, `GPD`, `Plakon`) with manual confirmation/override.
-   - Configurable **Symbol Reference Library** (with symbol images, aliases/terminology) and **Legend / Reference Document** uploads.
-   - **False-Positive Defense**: Separates genuine reviewer comments from `AutoCAD SHX Text` CAD artifacts, `ESTCODE` / single-letter grid labels, `Review done by Yes/No` status tables, stamps (`APPROVED`, `REVISE`, `IFC`), legends, and plain highlighted drawing titles.
+1. **Department-Aware Engineering Drawing Intelligence**:
+   - Automatic classification across **7 UCC engineering departments** (`Electrical Engineering`, `Piping Engineering`, `Pipe Support Engineering`, `Structural & Physical Design`, `System Engineering`, `GPD`, `Plakon`) with automatic mapping to the matching department error-code system (`General UCC`, `Pipe Supports`, `GPD`).
+   - Configurable **Symbol Reference Library** (with symbol images & aliases) and **Legend / Reference Document** uploads.
+   - **False-Positive Defense**: Separates actionable reviewer markups (handwritten notes, digital comments, crossed-out `TYP` deletions, added `"`, bracket cross-marks `X`, revision clouds, circled items, title-block redline replacements) from `AutoCAD SHX Text` artifacts, stamps, and green verified checkmarks (`Checked / No action required`).
 2. **Hybrid PDF & Image Processing Engine (`PyMuPDF` + `OpenCV` + optional `Tesseract`)**:
-   - Supports vector PDFs, scanned/image-only PDFs, hybrid PDFs, A4–A0/ANSI E mixed page sizes, portrait/landscape, multi-page packages (tested on 902-page structural reports), and JPG/PNG drawings.
-   - Deterministic PyMuPDF digital annotation extraction + safety net, adaptive DPI rendering, OpenCV colored markup detection, and multi-scale zoomed region crops.
-3. **Confidence-Based AI Auto-Approval & Mandatory Safety Gates**:
-   - Multi-component confidence scoring (`0–100`) across genuine comment detection, transcription clarity, category classification, discipline/symbol reliability, and comment-to-element association (ignoring N/A components cleanly).
-   - Default **90%** threshold (configurable globally, per category, and per discipline) plus mandatory safety gates blocking auto-approval on `[UNREADABLE]` handwriting, missing title-block drawing numbers, ambiguous associations, or unresolved duplicates.
-   - 7 workflow states: `AI Approved`, `Pending Review`, `Human Approved`, `Human Modified - Pending Approval`, `Human Modified - Approved`, `Rejected`, `Reopened - Pending Review`.
-4. **Application-Level Historical Learning (No Model Training)**:
-   - Interactive preview & mapping confirmation import for `Report Dynamic Sheet` (102 historical records) and `RAW - Pipesupport` from `reference/Error Tracking Sheet_Sample.xlsx`.
-   - RapidFuzz similarity retrieval + persistent feedback memory from approved observations only.
-5. **Exact UCC Excel Error Tracker Export (`OpenPyXL`)**:
-   - Default **Detailed Tracker** (`Sheet1 (2)` — 14 columns, unhidden in export), **Simple Tracker** (`Sheet1` — 9 columns), and **Pending Comments Draft** (clearly marked unapproved).
-   - Preserves original reference tables (Rows 12–40), formatting, styles, and keeps `reference/Error Tracking Sheet_Sample.xlsx` untouched.
-6. **10-Section Left-Sidebar Enterprise UI (`React + TypeScript + Vite + Tailwind + PDF.js + Recharts`)**:
-   - Dashboard, Project Setup & Upload, Extraction (pause/resume/cancel/retry + token/cost tracking), Interactive Split-Screen PDF.js Viewer (clickable bounding box overlays aligned across zoom & 90° rotations), Human Review & Approval (with cropped drawing evidence, bulk approve, merge duplicates, manual entry, full audit trail), Error Category & Symbol Manager, Historical Error Intelligence, Analytics & Pareto, Export Error Tracker, and Settings.
+   - Supports vector PDFs, scanned/image-only PDFs, hybrid PDFs, A4–A0/ANSI E mixed sizes, rotated drawings, multi-page packages, and JPG/PNG images.
+   - Extracts digital annotations + native PDF graphical markups (`Line`, `Ink`, `Circle`, `Polygon`, `Square`) with color and underlying text context, alongside adaptive DPI rendering and multi-scale quadrant/region crops.
+3. **One-Click Extraction & Confidence-Based Review**:
+   - Clicking **Extract** on the Drawing Upload page automatically navigates to **Extraction** and begins processing with live page progress, duplicate-job protection, pause/resume/cancel/retry, and token/cost logging.
+   - Multi-component confidence scoring with mandatory safety gates routing low-confidence or ambiguous graphical markups to **Human Review**.
+   - Inline **Edit / Correct** in both **Drawing & Comment Viewer** and **Human Review & Approval**; human approvals/rejections immediately synchronize with Analytics, Excel exports, and department-isolated feedback memory (`Live Feedback`).
+4. **Simplified Analytics & Frequency Reporting**:
+   - Retains 6 functional filters (**Engineering Department**, **Contract**, **Start/End Date & Time**, **Error Category**, **Recent Records**, and **PDF Multi-Selection**) backed by real database records.
+   - Clean **Frequency of Repetitive Errors** vertical bar chart ordered by configured department error codes.
+5. **Department-Specific Excel Error Tracker Export (`OpenPyXL`)**:
+   - Select an **Engineering Department** and one or multiple uploaded PDFs (`Select All` supported).
+   - Populates **Sheet 1 (`Detailed Error Tracker` / Company Template)** plus **Sheet 2 (`Repetitive Error Summary`)** with department totals and a native Excel BarChart matching Analytics totals. Works both with official UCC `.xlsx` templates (when present locally) and as a clean standalone workbook on fresh machines.
 
 ---
 
-## Project Structure
+## Quick Start on a New PC (Recommended)
 
-```text
-UCC API VERSION/
-├── backend/
-│   ├── app/
-│   │   ├── main.py                  # FastAPI entrypoint, DB init, CORS, SPA static mount
-│   │   ├── core/
-│   │   │   ├── config.py            # .env settings (GEMINI_API_KEY, GEMINI_MODEL, AI_PROVIDER, DB)
-│   │   │   └── database.py          # SQLAlchemy engine (SQLite WAL / PostgreSQL-ready)
-│   │   ├── models/db_models.py      # 15+ persistent ORM entities with audit history
-│   │   ├── schemas/schemas.py       # Pydantic structured AI & API schemas
-│   │   ├── ai/                      # Provider-independent AIProvider (Gemini + Ollama Gemma 4 stub)
-│   │   ├── services/                # PDF engine, confidence gates, feedback, repetition, Excel, analytics, job runner
-│   │   └── routers/api.py           # REST API endpoints for all 10 UI sections
-│   └── tests/test_platform.py       # Comprehensive backend + real UCC_DATASET + Excel + E2E tests
-├── frontend/                        # React + TypeScript + Vite + Tailwind + PDF.js + Recharts
-│   ├── src/
-│   │   ├── components/              # Persistent Sidebar, PdfAnnotationViewer, StatusBadge
-│   │   ├── pages/                   # 10 enterprise workflow pages
-│   │   └── api/client.ts            # Typed API client
-│   └── package.json
-├── reference/                       # Read-only UCC reference Excel template & problem PDF
-├── samples/                         # Clearly labelled SYNTHETIC test drawings (PDF, PNG, JPG)
-├── DATASET_AUDIT.md                 # Phase 1 recursive audit of ./UCC_DATASET/ (82 entries, 1,315 pages)
-├── EXCEL_TEMPLATE_AUDIT.md          # Phase 1 audit of all 5 worksheets & #REF! formula audit
-├── IMPLEMENTATION_PLAN.md           # Architecture & phase decisions
-├── requirements.txt
-├── .env.example
-└── .gitignore
+### Prerequisites
+- **Python 3.11+** (`python` / `python3`) — [python.org](https://www.python.org/)
+- **Node.js 18+** (`node` & `npm`) — [nodejs.org](https://nodejs.org/)
+- **Git** (to clone the repository)
+- *(Optional for scanned OCR fallback)* Tesseract OCR installed and added to `PATH`.
+
+### Windows (1-Click Setup & Run)
+```powershell
+git clone https://github.com/SohamVcodes/ucc-drawing-intelligence.git
+cd ucc-drawing-intelligence
+setup.bat
 ```
+After setup completes:
+1. Open `.env` (created automatically from `.env.example`) and paste your `GEMINI_API_KEY=...` — **or** leave it blank for now and enter your key inside the **Settings** tab once the app opens.
+2. Double-click or run:
+```powershell
+run.bat
+```
+This opens **http://127.0.0.1:8000** and starts the FastAPI + React production server.
+
+### macOS / Linux (1-Step Setup & Run)
+```bash
+git clone https://github.com/SohamVcodes/ucc-drawing-intelligence.git
+cd ucc-drawing-intelligence
+chmod +x setup.sh run.sh
+./setup.sh
+./run.sh
+```
+Open **http://127.0.0.1:8000** in your browser and add your Gemini API key in `.env` or **Settings**.
 
 ---
 
-## Local Installation & Setup
+## Manual Setup & Development Mode
 
-### 1. Backend Python Dependencies (Python 3.11+)
+### 1. Install Backend & Frontend Dependencies
 ```bash
+python -m venv .venv
+# Windows: .venv\Scripts\activate
+# macOS/Linux: source .venv/bin/activate
 pip install -r requirements.txt
-```
-*(Optional for fallback OCR on pure-scanned pages: install Tesseract OCR binary and ensure `tesseract` is on PATH.)*
 
-### 2. Frontend Dependencies (Node.js 18+)
-```bash
 cd frontend
 npm install
+npm run build
 cd ..
 ```
 
-### 3. Configure `.env`
-Copy `.env.example` to `.env` and add your Google AI Studio API key:
+### 2. Configure `.env`
+Copy `.env.example` to `.env`:
 ```env
 GEMINI_API_KEY=your_gemini_api_key_here
 GEMINI_MODEL=gemini-3.5-flash
@@ -91,30 +89,18 @@ DATABASE_URL=sqlite:///./data/ucc_tracker.db
 DEFAULT_AUTO_APPROVAL_THRESHOLD=90
 ```
 
----
+> **Automatic Database Initialization:** On first startup, the backend automatically creates `data/ucc_tracker.db` (SQLite WAL), `uploads/`, `exports/`, and `data/renders/`, and seeds all 7 Engineering Departments, 13 Broad Classifications, 17 General UCC Error Codes, 19+39 Pipe Support Error Codes, 41 GPD Error Codes, default symbols, and colour conventions. No manual DB migration script is needed.
+>
+> **Optional Company Templates:** Confidential `.xlsx` files and drawing datasets are excluded from Git via `.gitignore`. If you want exports to append directly into UCC's official formatted `.xlsx` sheets instead of the built-in standalone workbook, copy those 3 `.xlsx` files into `reference/` and `ucc new dataset(gpd and pipe support)/...` locally.
 
-## Running the Application
-
-### Option A: Production Single-Server Mode (FastAPI serving built React SPA)
-```bash
-cd frontend
-npm run build
-cd ..
-uvicorn backend.app.main:app --host 127.0.0.1 --port 8000
-```
-Open **http://127.0.0.1:8000** in your browser.
-
-### Option B: Development Mode (Hot-Reload Frontend + FastAPI Backend)
-Terminal 1 (Backend):
-```bash
-uvicorn backend.app.main:app --reload --port 8000
-```
-Terminal 2 (Frontend Vite dev server proxying `/api` to port 8000):
-```bash
-cd frontend
-npm run dev
-```
-Open **http://localhost:5173** in your browser.
+### 3. Run Servers
+- **Single-Server Production Mode**:
+  ```bash
+  uvicorn backend.app.main:app --host 127.0.0.1 --port 8000
+  ```
+- **Hot-Reload Development Mode**:
+  - Terminal 1: `uvicorn backend.app.main:app --reload --port 8000`
+  - Terminal 2: `cd frontend && npm run dev` (open **http://localhost:5173**)
 
 ---
 
@@ -122,8 +108,4 @@ Open **http://localhost:5173** in your browser.
 
 ```bash
 pytest -v backend/tests/test_platform.py
-```
-To run all tests (including legacy module smoke tests):
-```bash
-pytest -v
 ```

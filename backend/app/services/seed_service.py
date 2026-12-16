@@ -123,6 +123,115 @@ def _clean_code_label(raw: str) -> str:
     return re.sub(r"^\d+\.\s*", "", (raw or "").strip()).strip()
 
 
+PIPE_SUPPORT_BROAD_FALLBACK: list[tuple[int, str]] = [
+    (1, "Construction Clearances"),
+    (2, "References"),
+    (3, "Weld"),
+    (4, "Notes"),
+    (5, "Drawing Title Block"),
+    (6, "View"),
+    (7, "Cosmetic error"),
+    (8, "Incorrect file/folder"),
+    (9, "Dim error"),
+    (10, "Location"),
+    (11, "Interferences/misalignment"),
+    (12, "BOM"),
+    (13, "Inaccurate model"),
+    (14, "Risa cals issues/errors"),
+    (15, "Overwriting load Values"),
+    (16, "Pipe stress design errors"),
+    (17, "Load Table Notes/Titles/Details"),
+    (18, "Missing/Inaccurate detail"),
+    (19, "Enhancement/Additional info"),
+]
+
+PIPE_SUPPORT_SPECIFIC_FALLBACK: list[tuple[int, str]] = [
+    (1, "Support clashing"),
+    (2, "Bolt clearances/Guage/Weld Clearance"),
+    (3, "Reference dwg"),
+    (4, "Shop/field weld"),
+    (5, "Concrete Information (existing OR new)"),
+    (6, "Notes"),
+    (7, "BOM"),
+    (8, "Drawing Title Block"),
+    (9, "Grid marking"),
+    (10, "Weld Size"),
+    (11, "Dimensions"),
+    (12, "PSA Numbering"),
+    (13, "Weld Symbol representation"),
+    (14, "X drive path in Load Table (ACC)"),
+    (15, "Trademark symbol for conveyor pipes"),
+    (16, "Flatten Text in PDF"),
+    (17, "Resolution of force components"),
+    (18, "Working in ACC"),
+    (19, "Insulation"),
+    (20, "View (orientation/overlapping/Incorrect)"),
+    (21, "Text (Overlapping/Missing/wrong text)"),
+    (22, "U-bolt/ Torque"),
+    (23, "3D Modelling Missing items"),
+    (24, "3D Modelling Support Misalignment"),
+    (25, "Risa/Calc"),
+    (26, "Ease of welding at site (feasibility)"),
+    (27, "Same operating dead load/Plugged load values"),
+    (28, "Lateral thermal load for plain support for conveyor pipe"),
+    (29, "Revision status & load values for existing supports"),
+    (30, "Overwriting values in Load Table for CS lines"),
+    (31, "Improper Design"),
+    (32, "Existing steel evaluation"),
+    (33, "Spring Selection"),
+    (34, "Caeser Modelling errors"),
+    (35, "Load Table notes"),
+    (36, "Missing weld"),
+    (37, "3D model Incorrect parts selection"),
+    (38, "Drawing template/project name"),
+    (39, "Instrument clearance"),
+]
+
+GPD_CATEGORIES_FALLBACK: list[tuple[int, str]] = [
+    (1, "Overdimensioning or Underdimensioning"),
+    (2, "Dimensions inside of view"),
+    (3, "Titile block error ( Revision/ECR number/template/date/Scale format)"),
+    (4, "Standard drawing notes"),
+    (5, "Standard Dimensional requirement (REF/TYP/Straddling centerlines/dimension precision)"),
+    (6, "Standard text height and font for dimensions and notes"),
+    (7, "Typo errors"),
+    (8, "Part details shown are not complete for manufacturing"),
+    (9, "Standard requirement for specs"),
+    (10, "BOM errors"),
+    (11, "ECN lines and stock status errors"),
+    (12, "AX errors ( Drawing title, paint code, spares, Obsolete/Directly replaced/FPO)"),
+    (13, "Incorrect welding symbols/missing welding"),
+    (14, "Fastener part numbers and sizes like bolt length"),
+    (15, "Missing hole locating dimensions"),
+    (16, "Dimensioning to hidden lines"),
+    (17, "non removal of unwanted centerlines"),
+    (18, "linetype scale"),
+    (19, "Gap of dimension line from arc/ circle"),
+    (20, "Text alingment"),
+    (21, "Extra views which are not necessary/graphical errors"),
+    (22, "Incorrect profile/ Dimensions"),
+    (23, "Thickness provided in material section/Missing Material"),
+    (24, "View scales not correct"),
+    (25, "Part number taken for existing available parts in AX"),
+    (26, "Incorrect views or Extra views which are not necessary"),
+    (27, "P/N short form used in table"),
+    (28, "Estimated weight [LBS] formating"),
+    (29, "Short forms used for Bolt Circle, Part Number, Deep"),
+    (30, "Incorrect notes callouts"),
+    (31, "Dimensional overlap which can be easily removed"),
+    (32, "Incorrect views"),
+    (33, "Serial numbers on specification sheets"),
+    (34, "ECN not written for revised drawing"),
+    (35, "Wrong part number callout"),
+    (36, "Incorrect material"),
+    (37, "Old revision symbols not removed"),
+    (38, "Tolerance Error"),
+    (39, "In ECN new drawing mentioned for revised drawing"),
+    (40, "GD & T called out in notes"),
+    (41, "New BOM is not ticked in ECN for newly created BOM"),
+]
+
+
 def _load_pipe_support_categories() -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
     broad: list[tuple[int, str]] = []
     specific: list[tuple[int, str]] = []
@@ -137,7 +246,7 @@ def _load_pipe_support_categories() -> tuple[list[tuple[int, str]], list[tuple[i
                 s_code, s_name = ws.cell(r, 8).value, ws.cell(r, 9).value
                 if isinstance(s_code, (int, float)) and s_name and str(s_name).strip():
                     specific.append((int(s_code), _clean_code_label(str(s_name))))
-    return broad, specific
+    return (broad or list(PIPE_SUPPORT_BROAD_FALLBACK)), (specific or list(PIPE_SUPPORT_SPECIFIC_FALLBACK))
 
 
 def _load_gpd_categories() -> list[tuple[int, str]]:
@@ -150,7 +259,7 @@ def _load_gpd_categories() -> list[tuple[int, str]]:
                 g_code, g_name = ws.cell(r, 2).value, ws.cell(r, 3).value
                 if isinstance(g_code, (int, float)) and g_name and str(g_name).strip():
                     cats.append((int(g_code), _clean_code_label(str(g_name))))
-    return cats
+    return cats or list(GPD_CATEGORIES_FALLBACK)
 
 
 def seed_database(db: Session) -> None:

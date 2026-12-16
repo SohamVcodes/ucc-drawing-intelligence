@@ -698,15 +698,13 @@ def generate_ucc_excel_export(
         profile_key=profile_key,
     )
 
-    if export_format == "pipe_support":
+    if export_format == "pipe_support" and PIPE_SUPPORT_TEMPLATE_PATH.exists():
         wb = _export_pipe_support_workbook(rows)
         _write_detailed_tracker_sheet(wb, flat_rows, sheet_name="Detailed Error Tracker")
-    elif export_format == "gpd":
+    elif export_format == "gpd" and GPD_TEMPLATE_PATH.exists():
         wb = _export_gpd_workbook(rows)
         _write_detailed_tracker_sheet(wb, flat_rows, sheet_name="Detailed Error Tracker")
-    else:
-        if not TEMPLATE_PATH.exists():
-            raise FileNotFoundError(f"UCC Excel template not found at {TEMPLATE_PATH}")
+    elif export_format in ("detailed", "simple", "pending_draft") and TEMPLATE_PATH.exists():
         wb = openpyxl.load_workbook(TEMPLATE_PATH)
 
         use_detailed = export_format in ("detailed", "pending_draft")
@@ -821,6 +819,11 @@ def generate_ucc_excel_export(
 
         if not use_detailed:
             _write_detailed_tracker_sheet(wb, flat_rows, sheet_name="Detailed Error Tracker")
+    else:
+        # Standalone clean workbook fallback when company .xlsx templates are not present on a fresh machine
+        wb = openpyxl.Workbook()
+        wb.remove(wb.active)
+        _write_detailed_tracker_sheet(wb, flat_rows, sheet_name="Detailed Error Tracker")
 
     # Sheet 2: Repetitive Error Summary (required in EVERY exported workbook)
     _write_repetitive_summary_sheet(
