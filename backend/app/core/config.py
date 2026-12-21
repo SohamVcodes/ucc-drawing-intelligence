@@ -1,6 +1,6 @@
 """
 Backend configuration loaded from the project root `.env` file.
-Supports both Google Gemini (initial primary provider) and future Ollama (Gemma 4).
+Supports Google Gemini, OpenAI, Anthropic Claude, and custom OpenAI-compatible APIs.
 """
 
 from __future__ import annotations
@@ -35,13 +35,26 @@ for _d in (DATA_DIR, UPLOAD_DIR, EXPORT_DIR, RENDER_CACHE_DIR):
     _d.mkdir(parents=True, exist_ok=True)
 
 
+_ALLOWED_API_KEY_ENV_VARS = frozenset({
+    "GEMINI_API_KEY",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "CUSTOM_API_KEY",
+})
+
+
 @dataclass
 class Settings:
     gemini_api_key: str
     gemini_model: str
+    openai_api_key: str
+    openai_model: str
+    anthropic_api_key: str
+    anthropic_model: str
+    custom_api_key: str
+    custom_api_base_url: str
+    custom_api_model: str
     ai_provider: str
-    ollama_base_url: str
-    ollama_model: str
     database_url: str
     default_auto_approval_threshold: float
 
@@ -56,9 +69,14 @@ def get_settings(override_env: bool = True) -> Settings:
     return Settings(
         gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
         gemini_model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash").strip() or "gemini-3.5-flash",
+        openai_api_key=os.getenv("OPENAI_API_KEY", "").strip(),
+        openai_model=os.getenv("OPENAI_MODEL", "gpt-4o").strip() or "gpt-4o",
+        anthropic_api_key=os.getenv("ANTHROPIC_API_KEY", "").strip(),
+        anthropic_model=os.getenv("ANTHROPIC_MODEL", "claude-sonnet-4-20250514").strip() or "claude-sonnet-4-20250514",
+        custom_api_key=os.getenv("CUSTOM_API_KEY", "").strip(),
+        custom_api_base_url=os.getenv("CUSTOM_API_BASE_URL", "").strip(),
+        custom_api_model=os.getenv("CUSTOM_API_MODEL", "").strip(),
         ai_provider=os.getenv("AI_PROVIDER", "gemini").strip().lower() or "gemini",
-        ollama_base_url=os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").strip(),
-        ollama_model=os.getenv("OLLAMA_MODEL", "gemma4:latest").strip(),
         database_url=db_url,
         default_auto_approval_threshold=float(os.getenv("DEFAULT_AUTO_APPROVAL_THRESHOLD", "90")),
     )
@@ -69,6 +87,9 @@ def is_api_key_configured(api_key: str) -> bool:
         return False
     return api_key.lower() not in {
         "your_gemini_api_key_here",
+        "your_openai_api_key_here",
+        "your_anthropic_api_key_here",
+        "your_custom_api_key_here",
         "your_key",
         "your_api_key_here",
         "replace_me",
@@ -85,19 +106,22 @@ def mask_api_key(api_key: str) -> str:
     return f"{api_key[:4]}...{api_key[-4:]}"
 
 
-def update_env_api_key(new_api_key: str) -> None:
-    """Safely update GEMINI_API_KEY in backend `.env` without logging or persisting in SQL."""
+def update_env_api_key(new_api_key: str, env_var: str = "GEMINI_API_KEY") -> None:
+    """Safely update an AI provider API key in root `.env` without logging or persisting in SQL."""
+    target_var = env_var.strip().upper()
+    if target_var not in _ALLOWED_API_KEY_ENV_VARS:
+        raise ValueError(f"Unsupported API key env variable: {target_var}")
     cleaned = new_api_key.strip().replace("\r", "").replace("\n", "")
     lines = ENV_PATH.read_text(encoding="utf-8").splitlines() if ENV_PATH.exists() else []
     updated = False
     out_lines: list[str] = []
     for line in lines:
-        if line.strip().startswith("GEMINI_API_KEY="):
-            out_lines.append(f"GEMINI_API_KEY={cleaned}")
+        if line.strip().startswith(f"{target_var}="):
+            out_lines.append(f"{target_var}={cleaned}")
             updated = True
         else:
             out_lines.append(line)
     if not updated:
-        out_lines.insert(0, f"GEMINI_API_KEY={cleaned}")
+        out_lines.append(f"{target_var}={cleaned}")
     ENV_PATH.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
-    os.environ["GEMINI_API_KEY"] = cleaned
+    os.environ[target_var] = cleaned

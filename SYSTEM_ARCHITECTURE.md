@@ -9,7 +9,7 @@ Comprehensive architecture of the **UCC Intelligent Drawing Comments Extraction 
 The platform automates engineering drawing markup extraction, classification, confidence-based auto-approval, human-in-the-loop verification, repetitive-error clustering, and department-specific UCC Excel Error Tracker generation across **PDF, PNG, and JPG** drawings.
 
 > [!NOTE]
-> **Key Design Principle:** No AI/ML models are trained or fine-tuned. All visual understanding runs behind a provider-independent `AIProvider` interface backed by **Google Gemini** (`google-genai` SDK) today and a ready-to-use **Ollama / Gemma 4** local vision adapter for offline execution. Continuous improvement happens through **department-isolated Live Feedback memory** (RapidFuzz retrieval + human-correction lessons injected into prompts).
+> **Key Design Principle:** No AI/ML models are trained or fine-tuned. All visual understanding runs behind a provider-independent `AIProvider` interface backed by **Google Gemini** (`google-genai` SDK, default), **OpenAI**, **Anthropic Claude**, or any **Custom OpenAI-compatible** `/chat/completions` vision API (via `httpx`). Continuous improvement happens through **department-isolated Live Feedback memory** (RapidFuzz retrieval + human-correction lessons injected into prompts).
 
 ### Technology Stack
 
@@ -21,7 +21,7 @@ The platform automates engineering drawing markup extraction, classification, co
 | **Backend API** | Python 3.12, FastAPI, Uvicorn, Pydantic v2 | Async-capable REST API (`/api/*`), `/health`, production SPA static mount |
 | **ORM & Database** | SQLAlchemy 2.0, SQLite (WAL + FK, PostgreSQL-ready) | 21-table audit-tracked relational store with auto-migrations & idempotent seeding |
 | **PDF & Computer Vision** | PyMuPDF (`fitz`), OpenCV, Pillow, optional Tesseract OCR | Vector annotation extraction, adaptive DPI rendering, HSV colour detection, multi-scale crops |
-| **AI Providers** | `google-genai` (primary), `httpx` Ollama adapter (offline) | Structured JSON multimodal extraction with fallback, retries, thinking control, and cost logging |
+| **AI Providers** | `google-genai` (Gemini), `httpx` (OpenAI, Anthropic, Custom OpenAI-compatible) | Structured JSON multimodal extraction with fallback, retries, thinking control, and cost logging |
 | **Similarity & Learning** | RapidFuzz (`token_set_ratio`, `token_sort_ratio`) | Historical example retrieval, deduplication, cross-drawing error clustering |
 | **Reporting & Export** | OpenPyXL | Template-preserving UCC `.xlsx` trackers + `Repetitive Error Summary` native Excel `BarChart` |
 | **Containerization** | Multi-stage Docker (`node:22-slim` → `python:3.12-slim`) | Single-container deploy with persistent `/storage` symlinks and single-worker Uvicorn |
@@ -64,10 +64,15 @@ flowchart TB
         subgraph AILayer["AI Provider Layer (backend/app/ai/)"]
             Prompts["prompts.py (Context & FP-Guarded Prompt Builder)"]
             Base["base.py (AIProvider ABC)"]
-            Gemini["gemini_provider.py (google-genai SDK)"]
-            Ollama["ollama_provider.py (Gemma 4 /api/chat)"]
+            Gemini["gemini_provider.py (Default - google-genai SDK)"]
+            OpenAI["openai_compatible_provider.py (Optional - OpenAI / Custom)"]
+            Anthropic["anthropic_provider.py (Optional - Claude Messages)"]
+            Utils["utils.py (Shared Base64 & JSON Schema Helpers)"]
             Base --> Gemini
-            Base --> Ollama
+            Base --> OpenAI
+            Base --> Anthropic
+            OpenAI --> Utils
+            Anthropic --> Utils
         end
     end
 
@@ -79,9 +84,9 @@ flowchart TB
         FS_Tpl[("Optional Local .xlsx Templates\n(reference/, ucc new dataset)")]
     end
 
-    subgraph External["External / Optional Runtimes"]
-        GeminiAPI["Google Gemini API\n(Cloud Multimodal LLM)"]
-        OllamaSrv["Local Ollama Server\n(Offline Vision Model)"]
+    subgraph External["External APIs & Optional Runtimes"]
+        GeminiAPI["Google Gemini API\n(Default Cloud Multimodal LLM)"]
+        OtherAPI["OpenAI / Anthropic /\nCustom OpenAI-Compatible APIs\n(Optional via Settings)"]
         Tesseract["Tesseract OCR\n(Optional Scanned Fallback)"]
     end
 
@@ -118,8 +123,9 @@ flowchart TB
     ExcelSvc -.->|"If present locally"| FS_Tpl
     Feedback -.->|"Startup import"| FS_Tpl
 
-    Gemini -->|"HTTPS"| GeminiAPI
-    Ollama -.->|"HTTP :11434"| OllamaSrv
+    Gemini -->|"HTTPS (default)"| GeminiAPI
+    OpenAI -.->|"HTTPS (optional)"| OtherAPI
+    Anthropic -.->|"HTTPS (optional)"| OtherAPI
 ```
 
 Key entrypoints:
@@ -141,7 +147,7 @@ sequenceDiagram
     participant JR as JobRunner Thread
     participant CV as pdf_engine & colour_engine
     participant FB as feedback.py
-    participant AI as AIProvider (Gemini/Ollama)
+    participant AI as AIProvider (Gemini default)
     participant CS as confidence.py
 
     Eng->>API: POST /api/upload (or /projects/{id}/upload)
@@ -213,7 +219,7 @@ A single-page React 19 application with persistent left navigation ([Sidebar.tsx
 **Shared UI Components** (`frontend/src/components/`):
 - [PdfAnnotationViewer.tsx](frontend/src/components/PdfAnnotationViewer.tsx) — Renders PDFs client-side with `pdfjs-dist` worker, automatically falling back to server-rendered PyMuPDF PNG (`/api/documents/{id}/pages/{p}/image?dpi=180`) on parse failure or image files; supports zoom, rotation (transforms normalized `[0..1]` bbox coordinates for 0°/90°/180°/270°), auto-focus scrolling, and fullscreen mode.
 - [Sidebar.tsx](frontend/src/components/Sidebar.tsx) — 10-section navigation with live pending badge and approval progress bar.
-- [ApiLimitAlert.tsx](frontend/src/components/ApiLimitAlert.tsx) — Surfaces Gemini HTTP 429 quota/rate-limit or 401/403 auth failures with actionable remediation guidance.
+- [ApiLimitAlert.tsx](frontend/src/components/ApiLimitAlert.tsx) — Surfaces AI API HTTP 429 quota/rate-limit or 401/403 auth failures with actionable remediation guidance.
 - [StatusBadge.tsx](frontend/src/components/StatusBadge.tsx) — Consistent status pills for job and candidate approval states.
 
 ---
@@ -223,8 +229,10 @@ A single-page React 19 application with persistent left navigation ([Sidebar.tsx
 | Module | Class / Function | Responsibility |
 |---|---|---|
 | [base.py](backend/app/ai/base.py) | `AIProvider`, `ProviderCallResult` | Abstract contract returning `AIPageAnalysisResponse`, token counts, cost, latency, and cache flag; typed exceptions `AIProviderError`, `AIAuthError`, `AIRateLimitError` |
-| [gemini_provider.py](backend/app/ai/gemini_provider.py) | `GeminiProvider` | Official `google-genai` SDK implementation with structured JSON schema output (`response_schema=AIPageAnalysisResponse`), `MEDIA_RESOLUTION_HIGH`, `temperature=0.0`, `max_output_tokens=16384`, 70s HTTP timeout |
-| [ollama_provider.py](backend/app/ai/ollama_provider.py) | `OllamaGemmaProvider` | Local vision adapter posting base64 images + JSON schema to `{OLLAMA_BASE_URL}/api/chat` (`timeout=180s`, `estimated_cost_usd=0.0`) |
+| [gemini_provider.py](backend/app/ai/gemini_provider.py) | `GeminiProvider` *(default)* | Official `google-genai` SDK implementation with structured JSON schema output (`response_schema=AIPageAnalysisResponse`), `MEDIA_RESOLUTION_HIGH`, `temperature=0.0`, `max_output_tokens=16384`, 70s HTTP timeout |
+| [openai_compatible_provider.py](backend/app/ai/openai_compatible_provider.py) | `OpenAICompatibleProvider` *(optional)* | Selectable in Settings. Vision adapter via `httpx` for **OpenAI** (`https://api.openai.com/v1`) and **Custom OpenAI-compatible** `/chat/completions` APIs (OpenRouter, Groq, Together, Azure, vLLM, etc.); optional key for keyless endpoints, `response_format` fallback, `timeout=120s`, cost estimation for OpenAI models |
+| [anthropic_provider.py](backend/app/ai/anthropic_provider.py) | `AnthropicProvider` *(optional)* | Selectable in Settings. Anthropic Claude Messages API adapter via `httpx` (`https://api.anthropic.com/v1/messages`), base64 image + crop blocks, fence-stripped JSON validation, `timeout=120s`, tier-based cost estimation |
+| [utils.py](backend/app/ai/utils.py) | `encode_image_base64()`, `extract_json_text()`, `build_json_schema_prompt()` | Shared image encoding/JPEG downscaling, markdown fence stripping, and JSON schema prompt builder |
 | [prompts.py](backend/app/ai/prompts.py) | `build_drawing_analysis_prompt()` | Injects tracker profile, scope of work, 6-level colour rules, discipline symbols/reference docs, historical patterns, AI→Human correction lessons, pre-extracted PyMuPDF annotations, OpenCV HSV hint regions, and false-positive rules |
 
 **Gemini Reliability & Payload Strategy ([gemini_provider.py](backend/app/ai/gemini_provider.py)):**
@@ -549,10 +557,12 @@ flowchart LR
 
 - **Local Scripts**: Windows (`setup.bat`, `run.bat`) and Unix (`setup.sh`, `run.sh`) bootstrap `.venv`, copy `.env.example` → `.env`, build `frontend/dist` if missing, and launch Uvicorn on `http://127.0.0.1:8000`.
 - **Environment Configuration** ([config.py](backend/app/core/config.py), [.env.example](.env.example)):
-  - `GEMINI_API_KEY` — Google AI Studio key (stored in `.env` only, never persisted in SQL; masked in API responses via `mask_api_key()`).
+  - `GEMINI_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `CUSTOM_API_KEY` — Stored in `.env` only via allow-listed `update_env_api_key()`, never persisted in SQL; masked in API responses via `mask_api_key()`.
   - `GEMINI_MODEL` — Default `gemini-3.5-flash` (overridable via Settings UI).
-  - `AI_PROVIDER` — `"gemini"` (default) or `"ollama"`.
-  - `OLLAMA_BASE_URL` / `OLLAMA_MODEL` — Default `http://localhost:11434` / `gemma4:latest`.
+  - `AI_PROVIDER` — `"gemini"` (default), `"openai"`, `"anthropic"`, or `"openai_compatible"`.
+  - `OPENAI_MODEL` — Default `gpt-4o`.
+  - `ANTHROPIC_MODEL` — Default `claude-sonnet-4-20250514`.
+  - `CUSTOM_API_BASE_URL` / `CUSTOM_API_MODEL` — Base URL and model ID for OpenAI-compatible endpoints (overridable via Settings UI).
   - `DATABASE_URL` — Default `sqlite:///./data/ucc_tracker.db` (PostgreSQL URL supported).
   - `DEFAULT_AUTO_APPROVAL_THRESHOLD` — Default `90`.
 
@@ -562,8 +572,8 @@ flowchart LR
 
 | Aspect | Current Implementation | Architectural Implication |
 |---|---|---|
-| **Secrets Handling** | `GEMINI_API_KEY` lives strictly in `.env` and `os.environ`; masked in `/api/settings` | Safe from SQL dumps and frontend inspection |
-| **Cloud Privacy** | Explicit `cloud_consent_confirmed` flag on uploads & jobs; offline `OllamaGemmaProvider` adapter | Ready for air-gapped / on-prem compliance |
+| **Secrets Handling** | Provider API keys (`GEMINI_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `CUSTOM_API_KEY`) live strictly in `.env` and `os.environ`; masked in `/api/settings` | Safe from SQL dumps and frontend inspection |
+| **Cloud Privacy** | Explicit `cloud_consent_confirmed` flag enforced on uploads & jobs across all configured AI API providers | Prevents accidental transmission to external APIs |
 | **Confidential Assets** | `.xlsx` templates and drawing datasets excluded via `.gitignore` | Exports degrade gracefully to built-in workbook builders on clean clones |
 | **Authentication & CORS** | No user auth/RBAC layer; `CORSMiddleware(allow_origins=["*"])` | Designed for trusted internal/local deployment; add auth + restricted origins before public exposure |
 | **Single-Worker State** | `_JOB_SIGNALS` and `_DOC_RUN_LOCKS` are in-process Python dicts; Docker pins `--workers 1` | Horizontal scaling or multi-worker Uvicorn would require moving job coordination to a queue/DB (e.g., Celery/Redis or Postgres job locks) |

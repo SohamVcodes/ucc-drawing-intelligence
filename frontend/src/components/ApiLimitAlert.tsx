@@ -21,12 +21,12 @@ export const ApiLimitAlert: React.FC<{
   const isBusy = alert.kind === "service_busy";
 
   const title = isQuota
-    ? "Gemini API Limit / Quota Finished"
+    ? "AI API Limit / Quota Finished"
     : isAuth
-      ? "Gemini API Key Invalid or Rejected"
+      ? "AI API Key Invalid or Rejected"
       : isBusy
-        ? "Gemini Servers Temporarily Overloaded / Timed Out (503/504)"
-        : "Gemini Extraction Error";
+        ? "AI Provider Temporarily Overloaded / Timed Out (503/504)"
+        : "AI Extraction Error";
 
   const boxStyle = isBusy
     ? "bg-amber-50 border-2 border-amber-500 text-amber-950"

@@ -173,7 +173,7 @@ export const ProjectSetupPage: React.FC<{
         />
         <span>
           <strong>Cloud AI Processing Disclosure:</strong> I confirm authorization to transmit uploaded drawing
-          pages to the configured Gemini API when extraction starts (or switch to Ollama in Settings for local processing).
+          pages to the configured AI provider API when extraction starts (switch providers anytime in Settings).
         </span>
       </label>
 

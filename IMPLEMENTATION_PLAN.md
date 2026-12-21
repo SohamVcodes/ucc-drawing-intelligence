@@ -8,7 +8,7 @@ UCC API VERSION/
 │   ├── app/
 │   │   ├── main.py              # FastAPI entrypoint, CORS, static/media serving, lifespan init
 │   │   ├── core/
-│   │   │   ├── config.py        # .env config (GEMINI_API_KEY, GEMINI_MODEL, AI_PROVIDER, DB_URL)
+│   │   │   ├── config.py        # .env config (AI_PROVIDER, provider API keys/models, DB_URL)
 │   │   │   └── database.py      # SQLAlchemy engine & SessionLocal (SQLite WAL mode, PG-compatible)
 │   │   ├── models/
 │   │   │   └── db_models.py     # Projects, Documents, DrawingPages, Candidates, Categories,
@@ -18,7 +18,9 @@ UCC API VERSION/
 │   │   ├── ai/
 │   │   │   ├── base.py          # Abstract AIProvider interface (analyze_drawing_page)
 │   │   │   ├── gemini_provider.py # Official google-genai SDK implementation + cost/token tracking + backoff
-│   │   │   ├── ollama_provider.py # Future-ready Gemma 4 / Ollama adapter stub implementing AIProvider
+│   │   │   ├── openai_compatible_provider.py # OpenAI & custom OpenAI-compatible /chat/completions adapter (httpx)
+│   │   │   ├── anthropic_provider.py # Anthropic Claude Messages API adapter (httpx)
+│   │   │   ├── utils.py         # Shared base64 image encoding & JSON extraction helpers
 │   │   │   └── prompts.py       # Discipline-aware, symbol-aware, false-positive-guarded prompts
 │   │   ├── services/
 │   │   │   ├── pdf_engine.py    # PyMuPDF text/annot/region extraction, SHX/status filtering, adaptive DPI render, OpenCV markup hint crops
@@ -50,4 +52,4 @@ UCC API VERSION/
 2. **Adaptive Multi-Scale PDF Pipeline:** Page-wise processing with page-range selection, resilient MuPDF opening (`SD-55767-03-445_A_.pdf`), adaptive DPI rendering for A0/ANSI E sheets, and OpenCV markup region hints.
 3. **Composite Confidence & Safety Gates (Default 90% Threshold):** Multi-component scoring ignoring N/A components cleanly, plus mandatory gates blocking auto-approval on ambiguous handwriting, missing title block metadata, or uncertain element associations.
 4. **Template-Exact Excel Export:** Populate `Sheet1 (2)` (14 columns, unhidden) or `Sheet1` (9 columns) starting Row 5 Col B while shifting Rows 12–40 downward when exporting >6 rows.
-5. **Cloud Privacy & Future Ollama / Gemma 4 Readiness:** Explicit cloud-processing consent before Gemini calls + clean `AIProvider` abstraction.
+5. **Cloud Privacy & Multi-Provider Flexibility:** Explicit cloud-processing consent before API calls across all providers + clean `AIProvider` abstraction (Gemini, OpenAI, Anthropic Claude, and Custom OpenAI-compatible APIs).

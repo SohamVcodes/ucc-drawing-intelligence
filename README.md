@@ -2,7 +2,7 @@
 
 An enterprise engineering document intelligence platform built for **United Conveyor Corporation (UCC)** to automate the extraction, interpretation, classification, confidence-based auto-approval, human verification, recurring-error reporting, and exact UCC Excel Error Tracker export from engineering drawings (**PDF, PNG, JPG**).
 
-> **Architecture Note:** No AI/ML models are trained or fine-tuned. Multimodal visual understanding uses the official `google-genai` Python SDK (`GEMINI_MODEL` configurable in `.env` or UI Settings) behind a provider-independent `AIProvider` interface ready for offline **Gemma 4 via Ollama**.
+> **Architecture Note:** No AI/ML models are trained or fine-tuned. Multimodal visual understanding runs behind a provider-independent `AIProvider` interface supporting **Google Gemini** (`google-genai` SDK, default), **OpenAI**, **Anthropic Claude**, and **Custom OpenAI-compatible** `/chat/completions` APIs (OpenRouter, Groq, Together, Azure, vLLM, etc.), all configurable in `.env` or UI **Settings**.
 
 ---
 
@@ -83,8 +83,20 @@ Copy `.env.example` to `.env`:
 GEMINI_API_KEY=your_gemini_api_key_here
 GEMINI_MODEL=gemini-3.5-flash
 AI_PROVIDER=gemini
-OLLAMA_BASE_URL=http://localhost:11434
-OLLAMA_MODEL=gemma4:latest
+
+# Optional: OpenAI Vision API
+OPENAI_API_KEY=your_openai_api_key_here
+OPENAI_MODEL=gpt-4o
+
+# Optional: Anthropic Claude Vision API
+ANTHROPIC_API_KEY=your_anthropic_api_key_here
+ANTHROPIC_MODEL=claude-sonnet-4-20250514
+
+# Optional: Custom OpenAI-Compatible API (OpenRouter, Groq, Together, Azure, vLLM, etc.)
+CUSTOM_API_KEY=your_custom_api_key_here
+CUSTOM_API_BASE_URL=
+CUSTOM_API_MODEL=
+
 DATABASE_URL=sqlite:///./data/ucc_tracker.db
 DEFAULT_AUTO_APPROVAL_THRESHOLD=90
 ```
