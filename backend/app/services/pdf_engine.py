@@ -168,6 +168,7 @@ def inspect_document_pages(file_path: Path, file_ext: str) -> list[PageMetadata]
             seen_keys: set[tuple[str, str]] = set()
             graphical_types = {"Line", "StrikeOut", "Circle", "Square", "Polygon", "PolyLine", "Ink", "Caret"}
             graphical_added = 0
+            green_ticks_added = 0
             for annot in (page.annots() or []):
                 annot_type = annot.type[1] if annot.type and len(annot.type) > 1 else "Annotation"
                 info = annot.info or {}
@@ -190,8 +191,12 @@ def inspect_document_pages(file_path: Path, file_ext: str) -> list[PageMetadata]
                 if not content:
                     if annot_type not in graphical_types:
                         continue
-                    # Capture graphical markups colour-independently (boxes, clouds, arrows, strikethroughs, ink marks)
-                    # without suppressing green/black/other-coloured markups
+                    # Capture structural graphical markups colour-independently (boxes, clouds, circles, strikethroughs).
+                    # Cap only bare textless green Ink/Line/PolyLine marks so heavily checked sheets don't crowd the prompt.
+                    if c_name == "Green" and annot_type in ("Ink", "Line", "PolyLine"):
+                        if green_ticks_added >= 15:
+                            continue
+                        green_ticks_added += 1
                     if graphical_added >= 80:
                         continue
                     pad_pt = 6.0 if annot_type in ("Line", "StrikeOut", "Ink") else 4.0

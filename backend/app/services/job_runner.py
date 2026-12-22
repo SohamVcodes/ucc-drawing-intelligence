@@ -679,7 +679,13 @@ def _process_single_page(
         )
         effective_genuine = cand.is_genuine_comment or (
             text_has_action_intent
-            and cand.candidate_type not in ("Original drawing content", "Title or heading", "Legend or original engineering symbol", "Review status/stamp")
+            and cand.candidate_type not in (
+                "Original drawing content",
+                "Title or heading",
+                "Legend or original engineering symbol",
+                "Review status/stamp",
+                "Non-comment graphical markup",
+            )
         )
         if det_colour and not colour_res.conflict_detected:
             if (
@@ -698,7 +704,9 @@ def _process_single_page(
             # Override colour-based "checked" label when the comment itself asks for action/verification
             sem_cls = "Actionable correction"
             is_actionable = True
-        elif sem_cls in ("Checked / No action required", "Review status", "Original drawing content") and not text_has_action_intent:
+        elif sem_cls in ("Checked / No action required", "Review status", "Original drawing content") and (
+            not text_has_action_intent or not effective_genuine
+        ):
             is_actionable = False
             effective_genuine = False
 

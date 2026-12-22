@@ -2012,7 +2012,8 @@ def test_colour_independent_detection_and_context_reconciliation(tmp_path):
     # Bare uncoloured punctuation remains filtered
     assert _classify_digital_annotation("FreeText", "Reviewer", '"', colour="") == "Punctuation / Symbol Fragment"
 
-    # 3. Green graphical markups are NOT capped at 10
+    # 3. Green structural enclosures (Square/Polygon) are NOT capped at 10,
+    #    while bare textless green Ink/Line/PolyLine ticks cap gently at 15
     many_green_pdf = tmp_path / "many_green.pdf"
     d = fitz.open()
     pg = d.new_page(width=1000, height=700)
@@ -2020,6 +2021,10 @@ def test_colour_independent_detection_and_context_reconciliation(tmp_path):
         an = pg.add_rect_annot(fitz.Rect(20 + i * 50, 50, 55 + i * 50, 100))
         an.set_colors(stroke=(0.0, 0.502, 0.0))
         an.update()
+    for i in range(25):
+        tk = pg.add_line_annot((20 + i * 30, 160), (35 + i * 30, 175))
+        tk.set_colors(stroke=(0.0, 0.502, 0.0))
+        tk.update()
     # Add a black digital note far down the page with review intent
     pg.insert_text((60, 620), "Please verify with piping, it should be sch 80", fontsize=10, color=(0, 0, 0))
     d.save(str(many_green_pdf))
@@ -2027,7 +2032,9 @@ def test_colour_independent_detection_and_context_reconciliation(tmp_path):
 
     meta = inspect_document_pages(many_green_pdf, "pdf")[0]
     green_rects = [a for a in meta.digital_annotations if a.annot_type == "Square" and a.colour == "Green"]
+    green_ticks = [a for a in meta.digital_annotations if a.annot_type == "Line" and a.colour == "Green"]
     assert len(green_rects) == 15
+    assert len(green_ticks) == 15
 
     # Contextual text extraction finds black review text anywhere on the page
     ctx_blocks = extract_contextual_text_blocks(many_green_pdf, "pdf", 1)
@@ -2230,6 +2237,22 @@ def test_m70086_real_pdf_red_and_green_regression(temp_db):
                     handwriting_or_text_clarity=98.0,
                     association_clarity=95.0,
                 ),
+                # Bare green tick quoting 'Check Note 3' must stay auto-rejected (never flipped actionable!)
+                AICandidateExtraction(
+                    candidate_type="Non-comment graphical markup",
+                    is_genuine_comment=False,
+                    original_comment_transcription="Green tick mark beside 'Check Note 3'",
+                    normalized_interpretation="Checked OK; no action required.",
+                    markup_type="Tick mark",
+                    detected_colour="Green",
+                    semantic_classification="Checked / No action required",
+                    is_actionable_error=False,
+                    error_category="Notes",
+                    error_code=4,
+                    bbox=BoundingBoxSchema(x1=0.10, y1=0.10, x2=0.12, y2=0.12),
+                    handwriting_or_text_clarity=95.0,
+                    association_clarity=95.0,
+                ),
             ],
         ),
         provider_name="gemini",
@@ -2248,3 +2271,7 @@ def test_m70086_real_pdf_red_and_green_regression(temp_db):
     # Status table & bare YES / no chng must NOT be extracted as actionable errors
     assert all(c.original_comment.strip().lower() not in ("yes", "no", "no chng") for c in saved)
     assert all("review done by yes/no" not in c.original_comment.lower() for c in saved)
+    # Bare green tick quoting 'Check Note 3' stays Rejected (not flipped to Pending Review / AI Approved)
+    tick_cand = next(c for c in saved if "green tick mark" in c.original_comment.lower())
+    assert tick_cand.approval_status == "Rejected"
+    assert tick_cand.is_actionable_error is False
