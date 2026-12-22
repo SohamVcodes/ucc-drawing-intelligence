@@ -1,11 +1,24 @@
 import React, { useEffect, useState } from "react";
 import { api } from "../api/client";
+import { useAuth } from "../context/AuthContext";
 import { CorrectiveActionItem, TrackerProfileKey } from "../types";
 
+function departmentToProfileKey(dept: string): TrackerProfileKey {
+  const low = dept.trim().toLowerCase();
+  if (low.includes("pipe support")) return "PIPE_SUPPORT";
+  if (low === "gpd" || low.includes("general product")) return "GPD";
+  return "GENERAL";
+}
+
 export const HistoricalIntelligencePage: React.FC = () => {
-  const [profileFilter, setProfileFilter] = useState<string>("");
+  const { user, isAdmin } = useAuth();
+  const lockedDept = !isAdmin && user?.department ? user.department : "";
+  const lockedProfile: TrackerProfileKey | "" = lockedDept ? departmentToProfileKey(lockedDept) : "";
+  const canViewGpd = isAdmin || user?.department === "GPD";
+
+  const [profileFilter, setProfileFilter] = useState<string>(lockedProfile);
   const [preview, setPreview] = useState<any>(null);
-  const [previewProfile, setPreviewProfile] = useState<TrackerProfileKey>("GENERAL");
+  const [previewProfile, setPreviewProfile] = useState<TrackerProfileKey>(lockedProfile || "GENERAL");
   const [confirmedMappings, setConfirmedMappings] = useState<Record<string, number>>({});
   const [categories, setCategories] = useState<any[]>([]);
   const [disciplines, setDisciplines] = useState<any[]>([]);
@@ -15,7 +28,7 @@ export const HistoricalIntelligencePage: React.FC = () => {
   const [groups, setGroups] = useState<any[]>([]);
   const [gpdRepetitive, setGpdRepetitive] = useState<any[]>([]);
   const [actions, setActions] = useState<CorrectiveActionItem[]>([]);
-  const [actionProfileTab, setActionProfileTab] = useState<TrackerProfileKey>("PIPE_SUPPORT");
+  const [actionProfileTab, setActionProfileTab] = useState<TrackerProfileKey>(lockedProfile || "PIPE_SUPPORT");
   const [newAction, setNewAction] = useState({
     error_code: "",
     category_name: "",
@@ -27,26 +40,30 @@ export const HistoricalIntelligencePage: React.FC = () => {
     implementation_ease: "3",
   });
   const [searchQuery, setSearchQuery] = useState<string>("");
-  const [disciplineFilter, setDisciplineFilter] = useState<string>("");
+  const [disciplineFilter, setDisciplineFilter] = useState<string>(lockedDept);
   const [sourceFilter, setSourceFilter] = useState<string>("");
   const [msg, setMsg] = useState<string>("");
   const [err, setErr] = useState<string>("");
 
   const load = async () => {
+    setErr("");
     try {
+      const effDisc = lockedDept || disciplineFilter || undefined;
+      const effProfile = lockedProfile || profileFilter || undefined;
+      const effActionProfile: TrackerProfileKey = lockedProfile || actionProfileTab;
       const [exRes, grpRes, cats, discs, lStats, actRes, gpdRep] = await Promise.all([
         api.listHistoricalExamples({
           query: searchQuery || undefined,
-          discipline: disciplineFilter || undefined,
-          profile_key: profileFilter || undefined,
+          discipline: effDisc,
+          profile_key: effProfile,
           source_sheet: sourceFilter || undefined,
         }),
         api.listRepetitiveGroups(false),
         api.listCategories(false),
         api.listDisciplines(),
-        api.getLearningStats(disciplineFilter || undefined),
-        api.listCorrectiveActions(actionProfileTab),
-        api.listGpdRepetitive(),
+        api.getLearningStats(effDisc),
+        api.listCorrectiveActions(effActionProfile),
+        canViewGpd ? api.listGpdRepetitive() : Promise.resolve([]),
       ]);
       setExamples(exRes.items || []);
       if (exRes.total_count !== undefined) setTotalHist(exRes.total_count);
@@ -141,35 +158,39 @@ export const HistoricalIntelligencePage: React.FC = () => {
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
-          <button
-            onClick={async () => {
-              setErr("");
-              const r = await api.syncPdfsLearning();
-              setMsg(`Synced learning memory from earlier PDFs: ${r.total_live_feedback} unique PDF lessons active (${r.deduplicated_removed} duplicates merged).`);
-              await load();
-            }}
-            className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700"
-          >
-            Learn from Earlier PDFs
-          </button>
-          <button
-            onClick={() => handlePreviewWorkbook("GENERAL")}
-            className="px-3 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-semibold hover:bg-blue-700"
-          >
-            Import General Workbook
-          </button>
-          <button
-            onClick={() => handlePreviewWorkbook("PIPE_SUPPORT")}
-            className="px-3 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-semibold hover:bg-indigo-700"
-          >
-            Import Pipe Support (415+39)
-          </button>
-          <button
-            onClick={() => handlePreviewWorkbook("GPD")}
-            className="px-3 py-1.5 rounded-lg bg-teal-600 text-white text-xs font-semibold hover:bg-teal-700"
-          >
-            Import GPD (556+41)
-          </button>
+          {isAdmin && (
+            <>
+              <button
+                onClick={async () => {
+                  setErr("");
+                  const r = await api.syncPdfsLearning();
+                  setMsg(`Synced learning memory from earlier PDFs: ${r.total_live_feedback} unique PDF lessons active (${r.deduplicated_removed} duplicates merged).`);
+                  await load();
+                }}
+                className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700"
+              >
+                Learn from Earlier PDFs
+              </button>
+              <button
+                onClick={() => handlePreviewWorkbook("GENERAL")}
+                className="px-3 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-semibold hover:bg-blue-700"
+              >
+                Import General Workbook
+              </button>
+              <button
+                onClick={() => handlePreviewWorkbook("PIPE_SUPPORT")}
+                className="px-3 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-semibold hover:bg-indigo-700"
+              >
+                Import Pipe Support (415+39)
+              </button>
+              <button
+                onClick={() => handlePreviewWorkbook("GPD")}
+                className="px-3 py-1.5 rounded-lg bg-teal-600 text-white text-xs font-semibold hover:bg-teal-700"
+              >
+                Import GPD (556+41)
+              </button>
+            </>
+          )}
           <button
             onClick={() => api.listRepetitiveGroups(true).then(setGroups)}
             className="px-3 py-1.5 rounded-lg bg-slate-800 text-white text-xs font-semibold"
@@ -248,14 +269,21 @@ export const HistoricalIntelligencePage: React.FC = () => {
           </div>
           <div className="flex flex-wrap gap-2 text-xs">
             <select
-              value={profileFilter}
+              value={lockedProfile || profileFilter}
+              disabled={Boolean(lockedProfile)}
               onChange={(e) => setProfileFilter(e.target.value)}
-              className="px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white"
+              className="px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white disabled:bg-slate-100 disabled:text-slate-700"
             >
-              <option value="">All Profiles</option>
-              <option value="GENERAL">General UCC</option>
-              <option value="PIPE_SUPPORT">Pipe Support</option>
-              <option value="GPD">GPD</option>
+              {lockedProfile ? (
+                <option value={lockedProfile}>{lockedProfile}</option>
+              ) : (
+                <>
+                  <option value="">All Profiles</option>
+                  <option value="GENERAL">General UCC</option>
+                  <option value="PIPE_SUPPORT">Pipe Support</option>
+                  <option value="GPD">GPD</option>
+                </>
+              )}
             </select>
             <select
               value={sourceFilter}
@@ -268,12 +296,19 @@ export const HistoricalIntelligencePage: React.FC = () => {
               <option value="Live Feedback">Live Feedback</option>
             </select>
             <select
-              value={disciplineFilter}
+              value={lockedDept || disciplineFilter}
+              disabled={Boolean(lockedDept)}
               onChange={(e) => setDisciplineFilter(e.target.value)}
-              className="px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white"
+              className="px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white disabled:bg-slate-100 disabled:text-slate-700"
             >
-              <option value="">All Disciplines</option>
-              {disciplines.map((d) => <option key={d.id} value={d.name}>{d.name}</option>)}
+              {lockedDept ? (
+                <option value={lockedDept}>{lockedDept}</option>
+              ) : (
+                <>
+                  <option value="">All Disciplines</option>
+                  {disciplines.map((d) => <option key={d.id} value={d.name}>{d.name}</option>)}
+                </>
+              )}
             </select>
             <input
               placeholder="Test RapidFuzz similarity lookup (e.g. 'weld size missing')..."
@@ -354,7 +389,8 @@ export const HistoricalIntelligencePage: React.FC = () => {
         )}
       </div>
 
-      {/* GPD ECR Repetitive Analysis */}
+      {/* GPD ECR Repetitive Analysis (GPD & Admin only) */}
+      {canViewGpd && (
       <div className="bg-white rounded-xl border border-slate-200 p-4 space-y-2 shadow-xs text-xs">
         <div className="flex items-center justify-between">
           <h2 className="text-sm font-semibold text-slate-800">GPD ECR Repetitive Error Analysis</h2>
@@ -389,6 +425,7 @@ export const HistoricalIntelligencePage: React.FC = () => {
           </div>
         )}
       </div>
+      )}
 
       {/* Corrective Actions Manager */}
       <div className="bg-white rounded-xl border border-slate-200 p-4 space-y-3 shadow-xs text-xs">
@@ -398,11 +435,11 @@ export const HistoricalIntelligencePage: React.FC = () => {
             <p className="text-[11px] text-slate-500">Historical corrective actions are advisory suggestions; confirm leads, priority scores, and status below.</p>
           </div>
           <div className="flex gap-1.5">
-            {(["PIPE_SUPPORT", "GPD", "GENERAL"] as const).map((pk) => (
+            {(lockedProfile ? [lockedProfile] : (["PIPE_SUPPORT", "GPD", "GENERAL"] as const)).map((pk) => (
               <button
                 key={pk}
                 onClick={() => setActionProfileTab(pk)}
-                className={`px-2.5 py-1 rounded-lg font-medium ${actionProfileTab === pk ? "bg-slate-900 text-white" : "bg-slate-100 text-slate-700"}`}
+                className={`px-2.5 py-1 rounded-lg font-medium ${(lockedProfile || actionProfileTab) === pk ? "bg-slate-900 text-white" : "bg-slate-100 text-slate-700"}`}
               >
                 {pk}
               </button>

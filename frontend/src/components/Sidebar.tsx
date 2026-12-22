@@ -8,10 +8,12 @@ import {
   FolderPlus,
   History,
   LayoutDashboard,
+  LogOut,
   Settings,
+  ShieldCheck,
   Tags,
 } from "lucide-react";
-import { NavSection } from "../types";
+import { AuthUser, NavSection } from "../types";
 
 interface SidebarProps {
   active: NavSection;
@@ -19,9 +21,16 @@ interface SidebarProps {
   pendingCount: number;
   approvedCount: number;
   totalCount: number;
+  user: AuthUser;
+  onLogout: () => void;
 }
 
-const NAV_ITEMS: Array<{ id: NavSection; label: string; icon: React.FC<{ className?: string }> }> = [
+const NAV_ITEMS: Array<{
+  id: NavSection;
+  label: string;
+  icon: React.FC<{ className?: string }>;
+  adminOnly?: boolean;
+}> = [
   { id: "dashboard", label: "Dashboard", icon: LayoutDashboard },
   { id: "projects", label: "Drawing Upload", icon: FolderPlus },
   { id: "extraction", label: "Extraction", icon: Cpu },
@@ -31,7 +40,8 @@ const NAV_ITEMS: Array<{ id: NavSection; label: string; icon: React.FC<{ classNa
   { id: "history", label: "Historical Error Intelligence", icon: History },
   { id: "analytics", label: "Analytics & Pareto", icon: BarChart3 },
   { id: "exports", label: "Export Error Tracker", icon: FileSpreadsheet },
-  { id: "settings", label: "Settings", icon: Settings },
+  { id: "admin", label: "Users", icon: ShieldCheck, adminOnly: true },
+  { id: "settings", label: "Settings", icon: Settings, adminOnly: true },
 ];
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -40,8 +50,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
   pendingCount,
   approvedCount,
   totalCount,
+  user,
+  onLogout,
 }) => {
   const progressPct = totalCount > 0 ? Math.round((approvedCount / totalCount) * 100) : 0;
+  const visibleItems = NAV_ITEMS.filter((item) => !item.adminOnly || user.role === "admin");
 
   return (
     <aside className="w-68 shrink-0 bg-slate-900 text-slate-100 flex flex-col min-h-screen border-r border-slate-800">
@@ -59,7 +72,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       </div>
 
       <nav className="flex-1 px-2.5 py-3 space-y-1 overflow-y-auto">
-        {NAV_ITEMS.map((item) => {
+        {visibleItems.map((item) => {
           const Icon = item.icon;
           const isActive = active === item.id;
           return (
@@ -86,18 +99,37 @@ export const Sidebar: React.FC<SidebarProps> = ({
         })}
       </nav>
 
-      <div className="p-3.5 border-t border-slate-800 bg-slate-950/50">
-        <div className="flex items-center justify-between text-[11px] text-slate-400 mb-1.5">
-          <span>Approval Progress</span>
-          <span className="font-semibold text-slate-200">
-            {approvedCount}/{totalCount} ({progressPct}%)
-          </span>
+      <div className="p-3.5 border-t border-slate-800 bg-slate-950/50 space-y-3">
+        <div>
+          <div className="flex items-center justify-between text-[11px] text-slate-400 mb-1.5">
+            <span>Approval Progress</span>
+            <span className="font-semibold text-slate-200">
+              {approvedCount}/{totalCount} ({progressPct}%)
+            </span>
+          </div>
+          <div className="w-full bg-slate-800 h-1.5 rounded-full overflow-hidden">
+            <div className="bg-emerald-500 h-full transition-all" style={{ width: `${progressPct}%` }} />
+          </div>
+          <div className="mt-1.5 text-[11px] text-slate-400">
+            Pending Review: <span className="text-amber-400 font-semibold">{pendingCount}</span>
+          </div>
         </div>
-        <div className="w-full bg-slate-800 h-1.5 rounded-full overflow-hidden">
-          <div className="bg-emerald-500 h-full transition-all" style={{ width: `${progressPct}%` }} />
-        </div>
-        <div className="mt-2 text-[11px] text-slate-400">
-          Pending Review: <span className="text-amber-400 font-semibold">{pendingCount}</span>
+
+        <div className="pt-2.5 border-t border-slate-800 space-y-2.5">
+          <div className="min-w-0">
+            <div className="text-xs font-semibold text-white truncate">{user.full_name}</div>
+            <div className="text-[10px] text-blue-300 truncate">
+              {user.role === "admin" ? "Admin · All 7 Departments" : user.department}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onLogout}
+            className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg text-xs font-semibold bg-slate-800 text-rose-300 hover:bg-rose-600 hover:text-white border border-slate-700 hover:border-rose-500 transition-colors cursor-pointer"
+          >
+            <LogOut className="w-4 h-4 shrink-0" />
+            <span>Log Out</span>
+          </button>
         </div>
       </div>
     </aside>

@@ -54,6 +54,7 @@ _SQLITE_COLUMN_MIGRATIONS: dict[str, list[tuple[str, str]]] = {
         ("folder_ecr_hint", "VARCHAR(80) DEFAULT ''"),
         ("folder_date_hint", "VARCHAR(40) DEFAULT ''"),
         ("ucw_rating", "FLOAT"),
+        ("uploaded_by_user_id", "INTEGER"),
     ],
     "error_categories": [
         ("profile_key", "VARCHAR(32) DEFAULT 'GENERAL'"),
@@ -90,6 +91,9 @@ _SQLITE_COLUMN_MIGRATIONS: dict[str, list[tuple[str, str]]] = {
     "similarity_groups": [
         ("profile_key", "VARCHAR(32) DEFAULT 'GENERAL'"),
         ("ecr_number", "VARCHAR(80) DEFAULT ''"),
+    ],
+    "export_history": [
+        ("department", "VARCHAR(120) DEFAULT ''"),
     ],
 }
 

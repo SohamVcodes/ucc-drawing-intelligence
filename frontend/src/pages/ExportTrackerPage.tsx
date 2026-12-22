@@ -1,12 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { AlertTriangle, CheckCircle2, Download, FileSpreadsheet, Loader2, Save, Trash2 } from "lucide-react";
 import { api } from "../api/client";
+import { useAuth } from "../context/AuthContext";
 import { ProjectItem } from "../types";
 
 const SCOPE_OPTIONS = ["2D Drawing", "3D Model", "Load Table", "Calcs", "Design Report", "Other"];
 
 async function triggerBlobDownload(downloadUrl: string, fileName: string): Promise<void> {
-  const res = await fetch(downloadUrl);
+  const res = await fetch(downloadUrl, { credentials: "include" });
   if (!res.ok) {
     throw new Error(`Download failed (HTTP ${res.status})`);
   }
@@ -29,14 +30,18 @@ function departmentDefaultFormat(dept: string): "detailed" | "pipe_support" | "g
 }
 
 export const ExportTrackerPage: React.FC = () => {
+  const { user, isAdmin } = useAuth();
+  const lockedDept = !isAdmin && user?.department ? user.department : "";
   const [projects, setProjects] = useState<ProjectItem[]>([]);
   const [departments, setDepartments] = useState<string[]>([]);
   const [deptDocs, setDeptDocs] = useState<any[]>([]);
   const [history, setHistory] = useState<any[]>([]);
 
-  const [department, setDepartment] = useState<string>("");
+  const [department, setDepartment] = useState<string>(lockedDept);
   const [selectedDocIds, setSelectedDocIds] = useState<number[]>([]);
-  const [exportFormat, setExportFormat] = useState<"detailed" | "simple" | "pipe_support" | "gpd" | "pending_draft">("detailed");
+  const [exportFormat, setExportFormat] = useState<"detailed" | "simple" | "pipe_support" | "gpd" | "pending_draft">(
+    lockedDept ? departmentDefaultFormat(lockedDept) : "detailed"
+  );
   const [dateFrom, setDateFrom] = useState<string>("");
   const [dateTo, setDateTo] = useState<string>("");
   const [includeAiApproved, setIncludeAiApproved] = useState<boolean>(true);
@@ -265,14 +270,21 @@ export const ExportTrackerPage: React.FC = () => {
           <label className="space-y-1">
             <span className="text-slate-600 font-medium">1. Engineering Department</span>
             <select
-              value={department}
+              value={lockedDept || department}
+              disabled={Boolean(lockedDept)}
               onChange={(e) => handleDepartmentChange(e.target.value)}
-              className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white"
+              className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white disabled:bg-slate-100 disabled:text-slate-700"
             >
-              <option value="">All Departments</option>
-              {departments.map((d) => (
-                <option key={d} value={d}>{d}</option>
-              ))}
+              {lockedDept ? (
+                <option value={lockedDept}>{lockedDept}</option>
+              ) : (
+                <>
+                  <option value="">All Departments</option>
+                  {departments.map((d) => (
+                    <option key={d} value={d}>{d}</option>
+                  ))}
+                </>
+              )}
             </select>
           </label>
           <label className="space-y-1">

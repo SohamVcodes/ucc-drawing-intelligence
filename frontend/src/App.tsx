@@ -1,7 +1,10 @@
 import React, { useEffect, useState } from "react";
 import { api } from "./api/client";
 import { Sidebar } from "./components/Sidebar";
+import { AuthProvider, useAuth } from "./context/AuthContext";
 import { NavSection } from "./types";
+import { AuthPage } from "./pages/AuthPage";
+import { AdminUsersPage } from "./pages/AdminUsersPage";
 import { DashboardPage } from "./pages/DashboardPage";
 import { ProjectSetupPage } from "./pages/ProjectSetupPage";
 import { ExtractionPage } from "./pages/ExtractionPage";
@@ -13,7 +16,8 @@ import { AnalyticsParetoPage } from "./pages/AnalyticsParetoPage";
 import { ExportTrackerPage } from "./pages/ExportTrackerPage";
 import { SettingsPage } from "./pages/SettingsPage";
 
-export const App: React.FC = () => {
+const AuthenticatedApp: React.FC = () => {
+  const { user, loading, isAdmin, setUser, logout } = useAuth();
   const [section, setSection] = useState<NavSection>("dashboard");
   const [selectedDocId, setSelectedDocId] = useState<number | null>(null);
   const [counts, setCounts] = useState({ pending: 0, approved: 0, total: 0 });
@@ -34,10 +38,37 @@ export const App: React.FC = () => {
   };
 
   useEffect(() => {
+    if (!user) return;
     refreshSidebarCounts();
     const timer = setInterval(refreshSidebarCounts, 5000);
     return () => clearInterval(timer);
-  }, []);
+  }, [user]);
+
+  useEffect(() => {
+    if (user && !isAdmin && (section === "admin" || section === "settings")) {
+      setSection("dashboard");
+    }
+  }, [user, isAdmin, section]);
+
+  if (loading) {
+    return (
+      <div className="min-h-screen bg-slate-900 flex items-center justify-center text-slate-300 text-sm">
+        Checking session...
+      </div>
+    );
+  }
+
+  if (!user) {
+    return (
+      <AuthPage
+        onAuthenticated={(u) => {
+          setSection("dashboard");
+          setSelectedDocId(null);
+          setUser(u);
+        }}
+      />
+    );
+  }
 
   return (
     <div className="flex min-h-screen bg-slate-50 text-slate-900">
@@ -47,6 +78,8 @@ export const App: React.FC = () => {
         pendingCount={counts.pending}
         approvedCount={counts.approved}
         totalCount={counts.total}
+        user={user}
+        onLogout={logout}
       />
       <main className="flex-1 min-w-0 p-6 overflow-y-auto">
         {section === "dashboard" && <DashboardPage onNavigate={setSection} />}
@@ -80,10 +113,17 @@ export const App: React.FC = () => {
         {section === "history" && <HistoricalIntelligencePage />}
         {section === "analytics" && <AnalyticsParetoPage />}
         {section === "exports" && <ExportTrackerPage />}
-        {section === "settings" && <SettingsPage />}
+        {section === "admin" && isAdmin && <AdminUsersPage />}
+        {section === "settings" && isAdmin && <SettingsPage />}
       </main>
     </div>
   );
 };
+
+export const App: React.FC = () => (
+  <AuthProvider>
+    <AuthenticatedApp />
+  </AuthProvider>
+);
 
 export default App;

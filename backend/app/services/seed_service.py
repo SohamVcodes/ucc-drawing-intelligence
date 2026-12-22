@@ -14,15 +14,18 @@ import re
 import openpyxl
 from sqlalchemy.orm import Session
 
+from backend.app.core.auth import hash_secret, mask_join_code
 from backend.app.core.config import GPD_TEMPLATE_PATH, PIPE_SUPPORT_TEMPLATE_PATH, get_settings
 from backend.app.models.db_models import (
     AppSetting,
     BroadClassification,
+    DepartmentJoinCode,
     EngineeringDiscipline,
     ErrorCategory,
     MarkupColourProfile,
     MarkupColourRule,
     SymbolReference,
+    User,
 )
 
 DISCIPLINES_SEED = [
@@ -460,5 +463,31 @@ def seed_database(db: Session) -> None:
     for k, val in defaults.items():
         if not db.query(AppSetting).filter(AppSetting.key == k).first():
             db.add(AppSetting(key=k, value_json=json.dumps(val)))
+
+    # 7. Optional Admin Account & Per-Department Join Codes from `.env`
+    if settings.admin_email and settings.admin_password:
+        existing_admin = db.query(User).filter(User.email == settings.admin_email).first()
+        if not existing_admin:
+            db.add(
+                User(
+                    full_name=settings.admin_name,
+                    email=settings.admin_email,
+                    password_hash=hash_secret(settings.admin_password),
+                    role="admin",
+                    department=None,
+                    is_active=True,
+                )
+            )
+    for dept_name, plain_code in settings.dept_join_codes.items():
+        existing_code = db.query(DepartmentJoinCode).filter(DepartmentJoinCode.department == dept_name).first()
+        if not existing_code:
+            db.add(
+                DepartmentJoinCode(
+                    department=dept_name,
+                    code_hash=hash_secret(plain_code),
+                    code_preview=mask_join_code(plain_code),
+                    updated_by="ENV",
+                )
+            )
 
     db.commit()

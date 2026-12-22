@@ -1,9 +1,12 @@
 import React, { useEffect, useState } from "react";
 import { Edit3, FileUp, Image as ImageIcon, Palette, Trash2 } from "lucide-react";
 import { api } from "../api/client";
+import { useAuth } from "../context/AuthContext";
 import { ColourProfileItem, ErrorCategoryItem, SymbolItem, TrackerProfileKey } from "../types";
 
 export const CategorySymbolManagerPage: React.FC = () => {
+  const { user, isAdmin } = useAuth();
+  const lockedDept = !isAdmin && user?.department ? user.department : "";
   const [tab, setTab] = useState<"categories" | "colours" | "broad" | "symbols" | "refs" | "audit">("categories");
   const [profileFilter, setProfileFilter] = useState<TrackerProfileKey>("GENERAL");
   const [tierFilter, setTierFilter] = useState<"all" | "specific" | "broad">("all");
@@ -38,7 +41,7 @@ export const CategorySymbolManagerPage: React.FC = () => {
   >({});
 
   const [newSym, setNewSym] = useState({
-    discipline: "Pipe Support Engineering",
+    discipline: lockedDept || "Pipe Support Engineering",
     symbol_name: "",
     meaning: "",
     aliases: "",
@@ -48,7 +51,7 @@ export const CategorySymbolManagerPage: React.FC = () => {
   const [editingSymAliases, setEditingSymAliases] = useState("");
 
   const [refForm, setRefForm] = useState({
-    discipline: "Pipe Support Engineering",
+    discipline: lockedDept || "Pipe Support Engineering",
     title: "",
     doc_type: "Symbol Legend",
     notes: "",
@@ -59,22 +62,27 @@ export const CategorySymbolManagerPage: React.FC = () => {
   const [err, setErr] = useState("");
 
   const load = async () => {
-    const [c, cp, b, s, d, a, r] = await Promise.all([
-      api.listCategories(true),
-      api.listColourProfiles(),
-      api.listBroadClassifications(),
-      api.listSymbols(),
-      api.listDisciplines(),
-      api.getCategoryAuditLogs(),
-      api.listReferenceDocs(),
-    ]);
-    setCategories(c);
-    setColourProfiles(cp);
-    setBroads(b);
-    setSymbols(s);
-    setDisciplines(d);
-    setAuditLogs(a);
-    setRefDocs(r);
+    setErr("");
+    try {
+      const [c, cp, b, s, d, a, r] = await Promise.all([
+        api.listCategories(true),
+        api.listColourProfiles(),
+        api.listBroadClassifications(),
+        api.listSymbols(),
+        api.listDisciplines(),
+        isAdmin ? api.getCategoryAuditLogs() : Promise.resolve([]),
+        api.listReferenceDocs(),
+      ]);
+      setCategories(c);
+      setColourProfiles(cp);
+      setBroads(b);
+      setSymbols(s);
+      setDisciplines(d);
+      setAuditLogs(a);
+      setRefDocs(r);
+    } catch (e: any) {
+      setErr(e?.message || "Failed to load category and symbol configuration.");
+    }
   };
 
   useEffect(() => {
@@ -211,7 +219,7 @@ export const CategorySymbolManagerPage: React.FC = () => {
           ["broad", `Broader Classifications (${broads.length})`],
           ["symbols", `Symbol Reference Library (${symbols.length})`],
           ["refs", `Legends & Reference Docs (${refDocs.length})`],
-          ["audit", `Category Audit Logs (${auditLogs.length})`],
+          ...(isAdmin ? [["audit", `Category Audit Logs (${auditLogs.length})`]] : []),
         ].map(([k, lbl]) => (
           <button
             key={k}
@@ -270,6 +278,7 @@ export const CategorySymbolManagerPage: React.FC = () => {
             )}
           </div>
 
+          {isAdmin && (
           <form onSubmit={handleAddCat} className="bg-white rounded-xl border border-slate-200 p-4 grid grid-cols-1 md:grid-cols-7 gap-2.5 text-xs items-end">
             <select
               value={newCat.category_tier}
@@ -303,6 +312,7 @@ export const CategorySymbolManagerPage: React.FC = () => {
               Add Category
             </button>
           </form>
+          )}
 
           <div className="bg-white rounded-xl border border-slate-200 overflow-x-auto">
             <table className="w-full text-xs text-left">
@@ -316,7 +326,7 @@ export const CategorySymbolManagerPage: React.FC = () => {
                   <th className="px-3 py-2">Disciplines & Keywords</th>
                   <th className="px-3 py-2">Ver</th>
                   <th className="px-3 py-2">Status</th>
-                  <th className="px-3 py-2 text-right">Actions</th>
+                  {isAdmin && <th className="px-3 py-2 text-right">Actions</th>}
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -332,6 +342,7 @@ export const CategorySymbolManagerPage: React.FC = () => {
                       )}
                     </td>
                     <td className="px-3 py-2">
+                      {isAdmin ? (
                       <select
                         value={c.broad_classification_id ?? ""}
                         onChange={async (e) => {
@@ -343,6 +354,9 @@ export const CategorySymbolManagerPage: React.FC = () => {
                         <option value="">—</option>
                         {broads.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
                       </select>
+                      ) : (
+                        <span className="text-slate-600">{c.broad_classification_name || "—"}</span>
+                      )}
                     </td>
                     <td className="px-3 py-2 text-slate-500 max-w-xs">
                       <div className="truncate">{c.keywords.join(", ")}</div>
@@ -352,6 +366,7 @@ export const CategorySymbolManagerPage: React.FC = () => {
                     </td>
                     <td className="px-3 py-2">v{c.version}</td>
                     <td className="px-3 py-2">{c.is_active ? "Active" : "Inactive"}</td>
+                    {isAdmin && (
                     <td className="px-3 py-2 text-right whitespace-nowrap space-x-1">
                       <button
                         onClick={() => {
@@ -372,6 +387,7 @@ export const CategorySymbolManagerPage: React.FC = () => {
                         {c.is_active ? "Deactivate" : "Reactivate"}
                       </button>
                     </td>
+                    )}
                   </tr>
                 ))}
               </tbody>
@@ -387,6 +403,7 @@ export const CategorySymbolManagerPage: React.FC = () => {
             <strong>Colour Priority Hierarchy:</strong> Project-specific → Approved UCC Discipline-specific → Drawing Legend → Reviewer-specific → General Reference → Gemini context. Conflicts automatically route to <strong>Pending Review</strong>.
           </div>
 
+          {isAdmin && (
           <form onSubmit={handleCreateColourProfile} className="bg-white rounded-xl border border-slate-200 p-4 grid grid-cols-1 md:grid-cols-6 gap-2.5 text-xs items-end">
             <input
               required
@@ -421,6 +438,7 @@ export const CategorySymbolManagerPage: React.FC = () => {
               Create Profile
             </button>
           </form>
+          )}
 
           {colourProfiles.map((cp) => {
             const draft = ruleDraftByProfile[cp.id] || {
@@ -448,11 +466,12 @@ export const CategorySymbolManagerPage: React.FC = () => {
                     <p className="text-xs text-slate-500 mt-0.5">{cp.description}</p>
                   </div>
                   <button
+                    disabled={!isAdmin}
                     onClick={async () => {
                       await api.toggleColourProfile(cp.id);
                       await load();
                     }}
-                    className={`px-3 py-1 rounded-lg text-xs font-medium ${
+                    className={`px-3 py-1 rounded-lg text-xs font-medium disabled:opacity-75 ${
                       cp.is_active ? "bg-emerald-50 text-emerald-700" : "bg-slate-100 text-slate-500"
                     }`}
                   >
@@ -468,7 +487,7 @@ export const CategorySymbolManagerPage: React.FC = () => {
                       <th className="px-3 py-1.5">Semantic Classification</th>
                       <th className="px-3 py-1.5">Requires Action?</th>
                       <th className="px-3 py-1.5">Enabled</th>
-                      <th className="px-3 py-1.5 text-right">Remove</th>
+                      {isAdmin && <th className="px-3 py-1.5 text-right">Remove</th>}
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
@@ -480,6 +499,7 @@ export const CategorySymbolManagerPage: React.FC = () => {
                         <td className="px-3 py-1.5">
                           <input
                             type="checkbox"
+                            disabled={!isAdmin}
                             checked={r.requires_action}
                             onChange={async (e) => {
                               await api.updateColourRule(r.id, { requires_action: e.target.checked });
@@ -490,6 +510,7 @@ export const CategorySymbolManagerPage: React.FC = () => {
                         <td className="px-3 py-1.5">
                           <input
                             type="checkbox"
+                            disabled={!isAdmin}
                             checked={r.is_enabled}
                             onChange={async (e) => {
                               await api.updateColourRule(r.id, { is_enabled: e.target.checked });
@@ -497,6 +518,7 @@ export const CategorySymbolManagerPage: React.FC = () => {
                             }}
                           />
                         </td>
+                        {isAdmin && (
                         <td className="px-3 py-1.5 text-right">
                           <button
                             onClick={async () => {
@@ -508,11 +530,13 @@ export const CategorySymbolManagerPage: React.FC = () => {
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>
                         </td>
+                        )}
                       </tr>
                     ))}
                   </tbody>
                 </table>
 
+                {isAdmin && (
                 <div className="grid grid-cols-1 md:grid-cols-5 gap-2 text-xs items-center pt-1">
                   <input
                     placeholder="Colour (e.g. Purple)"
@@ -574,6 +598,7 @@ export const CategorySymbolManagerPage: React.FC = () => {
                     Add Colour Rule
                   </button>
                 </div>
+                )}
               </div>
             );
           })}
@@ -614,11 +639,16 @@ export const CategorySymbolManagerPage: React.FC = () => {
         <div className="space-y-4">
           <form onSubmit={handleAddSym} className="bg-white rounded-xl border border-slate-200 p-4 grid grid-cols-1 md:grid-cols-6 gap-2.5 text-xs items-end">
             <select
-              value={newSym.discipline}
+              value={lockedDept || newSym.discipline}
+              disabled={Boolean(lockedDept)}
               onChange={(e) => setNewSym({ ...newSym, discipline: e.target.value })}
-              className="px-2.5 py-1.5 border rounded-lg"
+              className="px-2.5 py-1.5 border rounded-lg disabled:bg-slate-100 disabled:text-slate-700"
             >
-              {disciplines.map((d) => <option key={d.id} value={d.name}>{d.name}</option>)}
+              {lockedDept ? (
+                <option value={lockedDept}>{lockedDept}</option>
+              ) : (
+                disciplines.map((d) => <option key={d.id} value={d.name}>{d.name}</option>)
+              )}
             </select>
             <input
               required
@@ -726,11 +756,16 @@ export const CategorySymbolManagerPage: React.FC = () => {
         <div className="space-y-4">
           <form onSubmit={handleUploadRefDoc} className="bg-white rounded-xl border border-slate-200 p-4 grid grid-cols-1 md:grid-cols-6 gap-2.5 text-xs items-end">
             <select
-              value={refForm.discipline}
+              value={lockedDept || refForm.discipline}
+              disabled={Boolean(lockedDept)}
               onChange={(e) => setRefForm({ ...refForm, discipline: e.target.value })}
-              className="px-2.5 py-1.5 border rounded-lg"
+              className="px-2.5 py-1.5 border rounded-lg disabled:bg-slate-100 disabled:text-slate-700"
             >
-              {disciplines.map((d) => <option key={d.id} value={d.name}>{d.name}</option>)}
+              {lockedDept ? (
+                <option value={lockedDept}>{lockedDept}</option>
+              ) : (
+                disciplines.map((d) => <option key={d.id} value={d.name}>{d.name}</option>)
+              )}
             </select>
             <select
               value={refForm.doc_type}
@@ -811,7 +846,7 @@ export const CategorySymbolManagerPage: React.FC = () => {
         </div>
       )}
 
-      {tab === "audit" && (
+      {isAdmin && tab === "audit" && (
         <div className="bg-white rounded-xl border border-slate-200 p-4 space-y-2 text-xs">
           {auditLogs.length === 0 ? (
             <div className="text-slate-400">No category mutations recorded yet.</div>
@@ -954,11 +989,16 @@ export const CategorySymbolManagerPage: React.FC = () => {
               <button type="button" onClick={() => setEditingSym(null)}>✕</button>
             </div>
             <select
-              value={editingSym.discipline}
+              value={lockedDept || editingSym.discipline}
+              disabled={Boolean(lockedDept)}
               onChange={(e) => setEditingSym({ ...editingSym, discipline: e.target.value })}
-              className="w-full px-2.5 py-1.5 border rounded-lg"
+              className="w-full px-2.5 py-1.5 border rounded-lg disabled:bg-slate-100 disabled:text-slate-700"
             >
-              {disciplines.map((d) => <option key={d.id} value={d.name}>{d.name}</option>)}
+              {lockedDept ? (
+                <option value={lockedDept}>{lockedDept}</option>
+              ) : (
+                disciplines.map((d) => <option key={d.id} value={d.name}>{d.name}</option>)
+              )}
             </select>
             <input
               required

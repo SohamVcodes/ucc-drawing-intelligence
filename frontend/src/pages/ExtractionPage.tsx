@@ -28,7 +28,6 @@ export const ExtractionPage: React.FC<{
   const [selectedDocId, setSelectedDocId] = useState<number | null>(preselectedDocId);
   const [pageStart, setPageStart] = useState<number>(1);
   const [pageEnd, setPageEnd] = useState<number>(1);
-  const [cloudConsent, setCloudConsent] = useState<boolean>(true);
   const [starting, setStarting] = useState<boolean>(false);
   const [cancellingUid, setCancellingUid] = useState<string | null>(null);
   const [apiLimitAlert, setApiLimitAlert] = useState<ApiLimitAlertData | null>(null);
@@ -86,7 +85,7 @@ export const ExtractionPage: React.FC<{
         document_id: selectedDoc.id,
         page_start: pageStart,
         page_end: pageEnd,
-        cloud_consent_confirmed: cloudConsent,
+        cloud_consent_confirmed: true,
         dpi: 0,
       });
       await refresh();

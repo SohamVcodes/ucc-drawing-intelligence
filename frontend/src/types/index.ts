@@ -8,7 +8,39 @@ export type NavSection =
   | "history"
   | "analytics"
   | "exports"
+  | "admin"
   | "settings";
+
+export type UserRole = "member" | "admin";
+
+export interface AuthUser {
+  id: number;
+  full_name: string;
+  email: string;
+  role: UserRole;
+  department: string | null;
+  is_active: boolean;
+  created_at: string | null;
+  last_login_at: string | null;
+}
+
+export interface JoinCodeStatus {
+  department: string;
+  is_configured: boolean;
+  code_preview: string;
+  updated_by: string;
+  updated_at: string | null;
+}
+
+export const UCC_DEPARTMENTS: string[] = [
+  "Electrical Engineering",
+  "Piping Engineering",
+  "Pipe Support Engineering",
+  "Structural & Physical Design",
+  "System Engineering",
+  "GPD",
+  "Plakon",
+];
 
 export type TrackerProfileKey = "GENERAL" | "PIPE_SUPPORT" | "GPD";
 

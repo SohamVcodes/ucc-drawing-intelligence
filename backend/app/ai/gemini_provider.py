@@ -33,10 +33,12 @@ _SYSTEM_INSTRUCTION = (
 
 _FALLBACK_GEMINI_MODELS = (
     "gemini-3.6-flash",
-    "gemini-2.5-flash",
-    "gemini-3.8-flash",
     "gemini-3.5-flash",
     "gemini-3.7-flash",
+    "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-2.5-flash",
 )
 
 
@@ -124,7 +126,7 @@ class GeminiProvider(AIProvider):
                     compact_contents.append(_encode_image_part(cpath, max_dim=1600, prefer_jpeg_over_bytes=500_000))
         compact_contents.append(prompt)
 
-        model_candidates = [target_model] + [m for m in _FALLBACK_GEMINI_MODELS if m != target_model][:4]
+        model_candidates = [target_model] + [m for m in _FALLBACK_GEMINI_MODELS if m != target_model]
         last_exc: Optional[Exception] = None
         saw_rate_limit = False
 

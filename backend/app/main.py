@@ -10,10 +10,11 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
-from backend.app.core.config import BASE_DIR, GPD_TEMPLATE_PATH, PIPE_SUPPORT_TEMPLATE_PATH, TEMPLATE_PATH
+from backend.app.core.config import BASE_DIR, GPD_TEMPLATE_PATH, PIPE_SUPPORT_TEMPLATE_PATH, TEMPLATE_PATH, get_settings
 from backend.app.core.database import Base, SessionLocal, engine, ensure_schema_migrations
 from backend.app.models.db_models import HistoricalExample
 from backend.app.routers.api import router as api_router
+from backend.app.routers.auth import router as auth_router
 from backend.app.services.feedback import (
     import_historical_workbook_data,
     import_profile_workbook_data,
@@ -47,14 +48,16 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+_settings = get_settings(override_env=False)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_settings.cors_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
+app.include_router(auth_router)
 app.include_router(api_router)
 
 
