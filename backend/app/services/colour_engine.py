@@ -20,22 +20,23 @@ def classify_pdf_rgb(rgb: Optional[tuple[float, ...]]) -> str:
     if not rgb or len(rgb) < 3:
         return ""
     r, g, b = float(rgb[0]), float(rgb[1]), float(rgb[2])
-    # Skip pure white / pure black CAD background strokes unless paired with explicit fill
+    # Skip pure white background strokes unless paired with explicit fill
     if r >= 0.94 and g >= 0.94 and b >= 0.94:
         return ""
     if r <= 0.12 and g <= 0.12 and b <= 0.12:
         return "Black"
     if r >= 0.65 and g >= 0.30 and g <= 0.72 and b <= 0.28:
         return "Orange"
-    if r >= 0.65 and g <= 0.35 and b <= 0.35:
+    if r >= 0.50 and g <= 0.35 and b <= 0.35 and r > g * 1.4 and r > b * 1.4:
         return "Red"
-    if r >= 0.70 and g >= 0.70 and b <= 0.35:
+    if r >= 0.65 and g >= 0.65 and b <= 0.35:
         return "Yellow"
-    if g >= 0.55 and r <= 0.62 and b <= 0.45:
+    # Support both bright green and dark green (e.g., [0.0, 0.502, 0.0] used in PDF markup tools)
+    if g >= 0.38 and r <= 0.62 and b <= 0.45 and g > r * 1.35 and g > b * 1.35:
         return "Green"
-    if b >= 0.55 and g >= 0.60 and r <= 0.60:
+    if b >= 0.50 and g >= 0.50 and r <= 0.55:
         return "Cyan"
-    if b >= 0.55 and r <= 0.38 and g <= 0.55:
+    if b >= 0.42 and r <= 0.38 and g <= 0.55 and b > r * 1.35 and b > g * 1.15:
         return "Blue"
     return "Other"
 

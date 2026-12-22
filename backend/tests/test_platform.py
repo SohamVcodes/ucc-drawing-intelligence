@@ -1979,3 +1979,272 @@ def test_department_auth_join_codes_and_isolation(tmp_path, monkeypatch):
         app.dependency_overrides.clear()
         db.close()
         engine.dispose()
+
+
+def test_colour_independent_detection_and_context_reconciliation(tmp_path):
+    import fitz
+    from backend.app.ai.prompts import build_drawing_analysis_prompt
+    from backend.app.services.colour_engine import classify_pdf_rgb
+    from backend.app.services.job_runner import (
+        _has_actionable_review_intent,
+        _reconcile_missed_digital_annotations,
+    )
+    from backend.app.services.pdf_engine import (
+        ContextTextBlock,
+        DigitalAnnotationCandidate,
+        _classify_digital_annotation,
+        extract_contextual_text_blocks,
+        extract_markup_crops,
+        inspect_document_pages,
+    )
+
+    # 1. Dark green / red / blue / black RGB classification
+    assert classify_pdf_rgb((0.0, 0.502, 0.0)) == "Green"
+    assert classify_pdf_rgb((0.0, 0.8, 0.0)) == "Green"
+    assert classify_pdf_rgb((1.0, 0.0, 0.0)) == "Red"
+    assert classify_pdf_rgb((0.0, 0.0, 0.6)) == "Blue"
+    assert classify_pdf_rgb((0.0, 0.0, 0.0)) == "Black"
+
+    # 2. Short markup symbols retained across ALL detected colours (no Red/Blue/Orange/Yellow whitelist)
+    for col in ("Red", "Green", "Blue", "Black", "Cyan", "Yellow", "Orange", "Other"):
+        assert _classify_digital_annotation("FreeText", "Reviewer", '"', colour=col) == "Short Markup Tag"
+        assert _classify_digital_annotation("FreeText", "Reviewer", "?", colour=col) == "Short Markup Tag"
+    # Bare uncoloured punctuation remains filtered
+    assert _classify_digital_annotation("FreeText", "Reviewer", '"', colour="") == "Punctuation / Symbol Fragment"
+
+    # 3. Green graphical markups are NOT capped at 10
+    many_green_pdf = tmp_path / "many_green.pdf"
+    d = fitz.open()
+    pg = d.new_page(width=1000, height=700)
+    for i in range(15):
+        an = pg.add_rect_annot(fitz.Rect(20 + i * 50, 50, 55 + i * 50, 100))
+        an.set_colors(stroke=(0.0, 0.502, 0.0))
+        an.update()
+    # Add a black digital note far down the page with review intent
+    pg.insert_text((60, 620), "Please verify with piping, it should be sch 80", fontsize=10, color=(0, 0, 0))
+    d.save(str(many_green_pdf))
+    d.close()
+
+    meta = inspect_document_pages(many_green_pdf, "pdf")[0]
+    green_rects = [a for a in meta.digital_annotations if a.annot_type == "Square" and a.colour == "Green"]
+    assert len(green_rects) == 15
+
+    # Contextual text extraction finds black review text anywhere on the page
+    ctx_blocks = extract_contextual_text_blocks(many_green_pdf, "pdf", 1)
+    assert any("verify with piping" in b.text.lower() for b in ctx_blocks)
+
+    # Crops include extra uncoloured/digital annotation regions even when OpenCV finds no coloured regions
+    blank_png = tmp_path / "blank.png"
+    import cv2, numpy as np
+    cv2.imwrite(str(blank_png), np.full((600, 800, 3), 255, dtype=np.uint8))
+    crops = extract_markup_crops(blank_png, [], document_id=999, page_number=1, extra_regions=[(0.1, 0.1, 0.3, 0.2)])
+    assert len(crops) >= 1
+
+    # 4. Prompt frames colour as supporting signal only and includes full-page context text blocks
+    prompt = build_drawing_analysis_prompt(
+        file_name="test.pdf",
+        page_number=1,
+        discipline_hint="System Engineering",
+        discipline_guidance="P&ID",
+        categories=[],
+        symbols=[],
+        historical_examples=[],
+        digital_annotations=[],
+        colored_regions=[],
+        native_text_snippet="",
+        ocr_snippet="",
+        context_text_blocks=[ContextTextBlock(text="See M-005.", bbox=(0.1, 0.2, 0.2, 0.25), font_colour="Black", score=6.0)],
+    )
+    assert "SUPPORTING SIGNAL ONLY" in prompt
+    assert "See M-005." in prompt
+    assert "Differentiate Original Drawing Text from Review Comments" in prompt
+
+    # 5. Actionable intent helper & missed digital annotation reconciliation (without duplicates/status noise)
+    assert _has_actionable_review_intent("Please verify with piping, it should be sch 80") is True
+    assert _has_actionable_review_intent("See M-005.") is True
+    assert _has_actionable_review_intent("Just show like this no need to take all the way long") is True
+    assert _has_actionable_review_intent("YES") is False
+
+    existing_ai = [
+        AICandidateExtraction(
+            candidate_type="Genuine reviewer comment",
+            is_genuine_comment=True,
+            original_comment_transcription="1.This newly added details are interfering with exiting details.",
+            normalized_interpretation="Rearrange interfering details.",
+            markup_type="Digital FreeText",
+            error_category="Interferences/misalignment",
+            error_code=11,
+            bbox=BoundingBoxSchema(x1=0.77, y1=0.85, x2=0.85, y2=0.95),
+            detected_colour="Red",
+        )
+    ]
+    digital_annots = [
+        # Already captured red comment (must NOT duplicate)
+        DigitalAnnotationCandidate(1, "FreeText", "Samit", "1.This newly added details are interfering with exiting details.", (0.77, 0.85, 0.85, 0.95), "Genuine candidate", "Red"),
+        # Missed green comment (MUST recover!)
+        DigitalAnnotationCandidate(1, "FreeText", "kamali", "Check how we show mounting of FS, this mounting shown is for rotameter", (0.12, 0.34, 0.17, 0.44), "Genuine candidate", "Green"),
+        # Missed black/uncoloured short tag paired with nearby graphical box (MUST recover!)
+        DigitalAnnotationCandidate(1, "Polygon", "kamali", "[Graphical Polygon]", (0.63, 0.30, 0.65, 0.32), "Graphical Markup", "Green"),
+        DigitalAnnotationCandidate(1, "FreeText", "kamali", '8"', (0.637, 0.296, 0.647, 0.305), "Short Markup Tag", ""),
+        # Distinct identical '8"' at a completely different valve position (MUST also recover!)
+        DigitalAnnotationCandidate(1, "Polygon", "kamali", "[Graphical Polygon]", (0.66, 0.09, 0.69, 0.11), "Graphical Markup", "Green"),
+        DigitalAnnotationCandidate(1, "FreeText", "kamali", '8"', (0.666, 0.084, 0.676, 0.093), "Short Markup Tag", ""),
+        # Bare status reply (MUST NOT recover!)
+        DigitalAnnotationCandidate(1, "FreeText", "SAMKUL", "no chng", (0.30, 0.89, 0.34, 0.90), "Genuine candidate", ""),
+        DigitalAnnotationCandidate(1, "FreeText", "POOMAR", "YES", (0.10, 0.10, 0.12, 0.12), "Genuine candidate", ""),
+    ]
+    reconciled = _reconcile_missed_digital_annotations(existing_ai, digital_annots)
+    texts = [c.original_comment_transcription for c in reconciled]
+    assert len([t for t in texts if "interfering" in t.lower()]) == 1
+    assert any("mounting of fs" in t.lower() for t in texts)
+    assert len([t for t in texts if t == '8"']) == 2
+    assert all(t.lower() not in ("no chng", "yes") for t in texts)
+
+    # 6. Confidence scoring does NOT unfairly penalize uncoloured genuine comments with strong visual/context evidence
+    uncoloured_eval = evaluate_candidate_confidence(
+        candidate=AICandidateExtraction(
+            candidate_type="Genuine reviewer comment",
+            is_genuine_comment=True,
+            original_comment_transcription="Please verify pipe schedule with piping.",
+            normalized_interpretation="Verify pipe schedule.",
+            markup_type="Rectangular/square annotation box",
+            drawing_element_referenced="Pipe label",
+            error_category="Notes",
+            error_code=4,
+            handwriting_or_text_clarity=96.0,
+            association_clarity=94.0,
+            symbol_clarity=100.0,
+        ),
+        drawing_number="M-70086-01-004",
+        matched_category={"id": 1, "name": "Notes", "error_code": 4, "keywords": ["verify", "note"]},
+        is_digital_exact=False,
+        has_colored_markup_evidence=False,
+        historical_similarity_score=80.0,
+        is_duplicate_unresolved=False,
+        threshold=90.0,
+    )
+    assert uncoloured_eval.components["genuine_detection"] == 92.0
+    assert uncoloured_eval.approval_status == "AI Approved"
+
+
+def test_m70086_real_pdf_red_and_green_regression(temp_db):
+    from backend.app.models.db_models import Document, DrawingPage, ExtractedCandidate, ProcessingJob, Project
+    from backend.app.services.job_runner import _process_single_page, _reconcile_missed_digital_annotations
+    from backend.app.services.pdf_engine import extract_contextual_text_blocks, inspect_document_pages
+
+    p004 = UCC_DATASET_DIR / "System Engineering" / "M-70086-01-004_B_.pdf"
+    p015 = UCC_DATASET_DIR / "System Engineering" / "M-70086-01-015_B_.pdf"
+    if not (p004.exists() and p015.exists()):
+        pytest.skip("M-70086 regression PDFs not present locally")
+
+    meta_004 = inspect_document_pages(p004, "pdf")
+    p1_004 = meta_004[0]
+    # Dark green graphical markups must be classified as Green (not 'Other') and NOT capped at 10
+    p1_004_green = [a for a in p1_004.digital_annotations if a.colour == "Green"]
+    assert len(p1_004_green) >= 15
+
+    # All key comments from the screenshots survive preprocessing & reconciliation
+    rec_004 = _reconcile_missed_digital_annotations([], p1_004.digital_annotations)
+    joined_004 = "\n".join(c.original_comment_transcription.lower() for c in rec_004)
+    for snippet in (
+        "please verify with piping",
+        "check how we show mounting",
+        'this line is 8", see depac program',
+        "see m-005",
+        "3\", ansi",
+    ):
+        assert snippet in joined_004, f"Missing expected M-70086-01-004 comment: {snippet}"
+    # All three separate '8"' valve corrections preserved as distinct entries
+    assert sum(1 for c in rec_004 if c.original_comment_transcription.strip() == '8"') == 3
+
+    ctx_004 = extract_contextual_text_blocks(p004, "pdf", 1)
+    assert any("verify with piping" in b.text.lower() or "mounting" in b.text.lower() for b in ctx_004)
+
+    # M-70086-01-015: BOTH red (Samit Mehta) and green (kamali) comments recovered cleanly without status table noise
+    p1_015 = inspect_document_pages(p015, "pdf")[0]
+    assert any(a.colour == "Red" for a in p1_015.digital_annotations)
+    assert any(a.colour == "Green" for a in p1_015.digital_annotations)
+
+    # End-to-end _process_single_page simulation: AI returns ONLY one red comment;
+    # pipeline must STILL recover green actionable comments instead of dropping or auto-rejecting them!
+    db, _ = temp_db
+    proj = Project(
+        project_date="2026-12-22",
+        contract_number="CPGCBL",
+        plant_name="Regression Plant",
+        epod_wo_number="WO-REG",
+        tracker_profile="GENERAL",
+    )
+    db.add(proj)
+    db.flush()
+    doc = Document(
+        project_id=proj.id,
+        file_name=p015.name,
+        stored_path=str(p015),
+        file_ext="pdf",
+        page_count=1,
+        detected_discipline="System Engineering",
+        confirmed_discipline="System Engineering",
+        tracker_profile="GENERAL",
+    )
+    db.add(doc)
+    db.flush()
+    page_row = DrawingPage(document_id=doc.id, page_number=1, paper_size=p1_015.paper_size, orientation=p1_015.orientation)
+    db.add(page_row)
+    job = ProcessingJob(
+        job_uid="JOB-REG-M70086",
+        project_id=proj.id,
+        document_id=doc.id,
+        provider="gemini",
+        model_name="gemini-3.5-flash",
+        page_start=1,
+        page_end=1,
+        total_pages=1,
+    )
+    db.add(job)
+    db.commit()
+
+    mock_provider = MagicMock()
+    mock_provider.provider_name = "gemini"
+    mock_provider.analyze_drawing_page.return_value = ProviderCallResult(
+        parsed=AIPageAnalysisResponse(
+            detected_discipline="System Engineering",
+            discipline_confidence=95.0,
+            drawing_number="M-70086-01-015",
+            drawing_title="P & I DIAGRAM",
+            revision="B",
+            candidates=[
+                AICandidateExtraction(
+                    candidate_type="Genuine reviewer comment",
+                    is_genuine_comment=True,
+                    original_comment_transcription="1.This newly added details are interfering with exiting details. Please rearrange otherwise add sheet 2 for that.",
+                    normalized_interpretation="Rearrange interfering newly added details or add sheet 2.",
+                    markup_type="Digital FreeText",
+                    reviewer_name="Samit Mehta",
+                    detected_colour="Red",
+                    semantic_classification="Actionable correction",
+                    is_actionable_error=True,
+                    error_category="Interferences/misalignment",
+                    error_code=11,
+                    bbox=BoundingBoxSchema(x1=0.769, y1=0.847, x2=0.849, y2=0.955),
+                    handwriting_or_text_clarity=98.0,
+                    association_clarity=95.0,
+                ),
+            ],
+        ),
+        provider_name="gemini",
+        model_name="gemini-3.5-flash",
+    )
+
+    _process_single_page(db, job, doc, page_row, p1_015, mock_provider, "gemini-3.5-flash", dpi=140)
+    saved = db.query(ExtractedCandidate).filter(ExtractedCandidate.document_id == doc.id).all()
+    saved_texts = [c.original_comment.lower() for c in saved]
+    assert any("interfering" in t for t in saved_texts)
+    assert any("just show like this" in t for t in saved_texts)
+    # Green actionable comments recovered into Pending Review (NOT auto-rejected!)
+    silo_cand = next(c for c in saved if "just show like this" in c.original_comment.lower())
+    assert silo_cand.approval_status == "Pending Review"
+    assert silo_cand.is_actionable_error is True
+    # Status table & bare YES / no chng must NOT be extracted as actionable errors
+    assert all(c.original_comment.strip().lower() not in ("yes", "no", "no chng") for c in saved)
+    assert all("review done by yes/no" not in c.original_comment.lower() for c in saved)

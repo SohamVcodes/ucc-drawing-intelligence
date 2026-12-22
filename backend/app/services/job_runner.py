@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import threading
 import uuid
 from pathlib import Path
@@ -47,6 +48,7 @@ from backend.app.services.feedback import (
 from backend.app.services.pdf_engine import (
     detect_colored_markup_regions,
     detect_colored_markup_regions_with_colours,
+    extract_contextual_text_blocks,
     extract_markup_crops,
     extract_quadrant_crops,
     inspect_document_pages,
@@ -54,6 +56,137 @@ from backend.app.services.pdf_engine import (
     run_supporting_ocr,
     sample_bbox_dominant_colour,
 )
+
+_ACTIONABLE_TEXT_RE = re.compile(
+    r"\b(please|verify|check|confirm|update|change|revise|modify|correct|wrong|missing|add|added|remove|delete|"
+    r"replace|rearrange|eliminat\w*|interfer\w*|clash\w*|should\s+be|need\s+to|needs?\s+\w+|no\s+need|"
+    r"just\s+show|show\s+\w+|refer|see\s+[a-z0-9]|hold|suggest\w*|recommend\w*|clarif\w*|fix|move|shift|align|"
+    r"this\s+line|sizing|size\s+to|as\s+per|do\s+not|don't|must\s+be|can\s+be|not\s+correct|seems?\s+correct)\b|\?",
+    re.IGNORECASE,
+)
+
+_NON_COMMENT_STATUS_TOKENS = {"yes", "no", "ok", "done", "n/a", "na", "no chng", "no change", "checked", "verified"}
+
+
+def _has_actionable_review_intent(text: str) -> bool:
+    """Detect whether comment text carries corrective, instructional, verification, or modification intent."""
+    return bool(text and _ACTIONABLE_TEXT_RE.search(text))
+
+
+def _bbox_center(bbox: tuple[float, float, float, float]) -> tuple[float, float]:
+    return (bbox[0] + bbox[2]) / 2.0, (bbox[1] + bbox[3]) / 2.0
+
+
+def _bbox_distance(b1: tuple[float, float, float, float], b2: tuple[float, float, float, float]) -> float:
+    c1x, c1y = _bbox_center(b1)
+    c2x, c2y = _bbox_center(b2)
+    return ((c1x - c2x) ** 2 + (c1y - c2y) ** 2) ** 0.5
+
+
+def _bbox_iou(b1: tuple[float, float, float, float], b2: tuple[float, float, float, float]) -> float:
+    ix1, iy1 = max(b1[0], b2[0]), max(b1[1], b2[1])
+    ix2, iy2 = min(b1[2], b2[2]), min(b1[3], b2[3])
+    if ix2 <= ix1 or iy2 <= iy1:
+        return 0.0
+    inter = (ix2 - ix1) * (iy2 - iy1)
+    a1 = max(0.0, b1[2] - b1[0]) * max(0.0, b1[3] - b1[1])
+    a2 = max(0.0, b2[2] - b2[0]) * max(0.0, b2[3] - b2[1])
+    union = a1 + a2 - inter
+    return inter / union if union > 0 else 0.0
+
+
+def _is_annotation_covered_by_candidates(da, candidates: list[AICandidateExtraction]) -> bool:
+    """Check whether a PyMuPDF digital annotation is already represented in AI candidates (text or spatial overlap)."""
+    da_txt = re.sub(r"\s+", " ", (da.content or "").strip().lower())
+    da_alnum = re.sub(r"[^a-z0-9]", "", da_txt)
+    if not da_alnum:
+        return True
+    for c in candidates:
+        ct = re.sub(r"\s+", " ", (c.original_comment_transcription or "").strip().lower())
+        ct_alnum = re.sub(r"[^a-z0-9]", "", ct)
+        cb = (c.bbox.x1, c.bbox.y1, c.bbox.x2, c.bbox.y2)
+        dist = _bbox_distance(da.bbox, cb)
+        iou = _bbox_iou(da.bbox, cb)
+        # Short tag/value correction (e.g. '8"', '6"', 'gal'): only consider covered if it actually overlaps
+        # OR matches an identical short candidate right at the same position (dist <= 0.035).
+        # Avoid letting a sentence like 'this line is 8", see DEPAC' swallow a separate valve '8"' tag!
+        if len(da_alnum) <= 4:
+            if iou >= 0.35 or (da_txt == ct and dist <= 0.035):
+                return True
+            continue
+        # Direct containment or strong overlap near the same location
+        if len(da_alnum) >= 5 and ct_alnum and (da_alnum in ct_alnum or ct_alnum in da_alnum):
+            if dist <= 0.16 or iou >= 0.15 or len(da_alnum) >= 15:
+                return True
+        if ct and fuzz.token_set_ratio(da_txt, ct) >= 78.0 and (dist <= 0.15 or iou >= 0.10 or len(da_txt) >= 20):
+            return True
+    return False
+
+
+def _has_nearby_graphical_annot(da, all_annots: list) -> bool:
+    """Return True if a text annotation sits adjacent to a drawn box/arrow/polygon/circle/line/ink markup."""
+    for other in all_annots:
+        if other is da or other.pre_label != "Graphical Markup":
+            continue
+        if _bbox_distance(da.bbox, other.bbox) <= 0.14 or _bbox_iou(da.bbox, other.bbox) > 0.0:
+            return True
+    return False
+
+
+def _reconcile_missed_digital_annotations(
+    merged_candidates: list[AICandidateExtraction],
+    digital_annotations: list,
+) -> list[AICandidateExtraction]:
+    """
+    Colour-independently recover genuine PyMuPDF digital text annotations that the vision pass missed
+    (even when the AI already found other comments on the page!), without adding duplicates or status noise.
+    """
+    result = list(merged_candidates)
+    for da in digital_annotations:
+        if da.pre_label not in ("Genuine candidate", "Short Markup Tag"):
+            continue
+        raw = (da.content or "").strip()
+        low = re.sub(r"\s+", " ", raw.lower())
+        if not raw or low in _NON_COMMENT_STATUS_TOKENS:
+            continue
+        if _is_annotation_covered_by_candidates(da, result):
+            continue
+
+        words = raw.split()
+        has_intent = _has_actionable_review_intent(raw)
+        near_graphic = _has_nearby_graphical_annot(da, digital_annotations)
+        is_multiword_note = len(words) >= 3 and len(raw) >= 12
+        is_short_markup_with_context = da.pre_label == "Short Markup Tag" and near_graphic
+        if not (has_intent or (is_multiword_note and near_graphic) or is_short_markup_with_context or (len(words) >= 5 and len(raw) >= 25)):
+            continue
+
+        reason = (
+            "Recovered from PDF digital annotation missed by vision pass; verify category and actionability."
+            if result
+            else "Fallback from PyMuPDF digital annotation because AI returned 0 comments; verify category."
+        )
+        result.append(
+            AICandidateExtraction(
+                candidate_type="Genuine reviewer comment",
+                is_genuine_comment=True,
+                original_comment_transcription=raw,
+                normalized_interpretation=f"Digital PDF {da.annot_type} annotation by {da.author}: {raw}",
+                markup_type=f"Digital {da.annot_type}",
+                reviewer_name=da.author,
+                detected_colour=da.colour or "",
+                semantic_classification="Actionable correction" if has_intent else "Uncertain markup",
+                is_actionable_error=True,
+                error_category="Notes",
+                error_code=4,
+                bbox=BoundingBoxSchema(x1=da.bbox[0], y1=da.bbox[1], x2=da.bbox[2], y2=da.bbox[3]),
+                is_digital_annotation_match=True,
+                handwriting_or_text_clarity=99.0,
+                association_clarity=85.0 if near_graphic else 74.0,
+                symbol_clarity=100.0,
+                uncertainty_reason=reason,
+            )
+        )
+    return result
 
 _JOB_SIGNALS: dict[str, str] = {}
 _JOB_LOCK = threading.Lock()
@@ -350,20 +483,48 @@ def _process_single_page(
 
     colored_regions_info = detect_colored_markup_regions_with_colours(png_path)
     colored_regions = [item["bbox"] for item in colored_regions_info]
+    # Also include uncoloured/black/green digital annotation bboxes so crops never rely solely on colour saturation
+    annot_crop_regions = [
+        a.bbox for a in page_meta.digital_annotations if a.pre_label in ("Genuine candidate", "Short Markup Tag")
+    ]
     is_large_or_scanned = page_meta.is_scanned or max(page_meta.width_pt, page_meta.height_pt) > 900
     crop_images: list[tuple[str, Path]] = []
     if page_meta.is_scanned or is_large_or_scanned:
-        # Send overlapping quadrants + top markup detail crops so small red symbols & corner edits stay crisp
+        # Send overlapping quadrants + top markup/annotation detail crops so small symbols & corner edits stay crisp
         crop_images.extend(extract_quadrant_crops(png_path, doc.id, page_row.page_number))
-        if colored_regions:
-            crop_images.extend(extract_markup_crops(png_path, colored_regions, doc.id, page_row.page_number, max_crops=4))
-    elif colored_regions:
-        crop_images.extend(extract_markup_crops(png_path, colored_regions, doc.id, page_row.page_number, max_crops=4))
+        if colored_regions or annot_crop_regions:
+            crop_images.extend(
+                extract_markup_crops(
+                    png_path,
+                    colored_regions,
+                    doc.id,
+                    page_row.page_number,
+                    max_crops=4,
+                    extra_regions=annot_crop_regions,
+                )
+            )
+    elif colored_regions or annot_crop_regions:
+        crop_images.extend(
+            extract_markup_crops(
+                png_path,
+                colored_regions,
+                doc.id,
+                page_row.page_number,
+                max_crops=4,
+                extra_regions=annot_crop_regions,
+            )
+        )
 
-    ocr_snippet = run_supporting_ocr(png_path) if page_meta.is_scanned else ""
+    # Run OCR on scanned AND hybrid/flattened PDFs that contain embedded raster images
+    should_run_ocr = page_meta.is_scanned or getattr(page_meta, "has_embedded_images", False)
+    ocr_snippet = run_supporting_ocr(png_path) if should_run_ocr else ""
+
+    # Colour-independently scan ALL digital text blocks across the entire page (margins, corners, title block, interior)
+    context_text_blocks = extract_contextual_text_blocks(file_path, doc.file_ext, page_row.page_number, max_blocks=60)
 
     hist_query = " ".join(
         [a.content for a in page_meta.digital_annotations if a.content]
+        + [tb.text for tb in context_text_blocks[:12]]
         + [page_meta.raw_text_snippet[:350], ocr_snippet[:350]]
     )
     learning_ctx = retrieve_historical_learning_context(
@@ -394,6 +555,7 @@ def _process_single_page(
         scope_of_work=scope_of_work,
         colour_rules_text=colour_rules_text,
         colored_regions_with_colours=colored_regions_info,
+        context_text_blocks=context_text_blocks,
     )
 
     img_hash = hashlib.sha256(png_path.read_bytes()).hexdigest()
@@ -456,44 +618,19 @@ def _process_single_page(
         ExtractedCandidate.page_number == page_row.page_number,
     ).delete(synchronize_session=False)
 
-    # Whole-image extraction takes precedence: only fall back to PyMuPDF multi-word digital comments
-    # if the AI returned zero genuine comments for this page (prevents injecting random fragment tags).
-    merged_candidates = list(parsed_resp.candidates)
-    genuine_ai_count = sum(1 for c in merged_candidates if c.is_genuine_comment)
-    if genuine_ai_count == 0:
-        for da in page_meta.digital_annotations:
-            if da.pre_label != "Genuine candidate":
-                continue
-            words = da.content.strip().split()
-            if len(words) < 3 or len(da.content.strip()) < 15:
-                continue
-            merged_candidates.append(
-                AICandidateExtraction(
-                    candidate_type="Genuine reviewer comment",
-                    is_genuine_comment=True,
-                    original_comment_transcription=da.content,
-                    normalized_interpretation=f"Digital PDF {da.annot_type} annotation by {da.author}: {da.content}",
-                    markup_type=f"Digital {da.annot_type}",
-                    reviewer_name=da.author,
-                    error_category="Notes",
-                    error_code=4,
-                    bbox=BoundingBoxSchema(x1=da.bbox[0], y1=da.bbox[1], x2=da.bbox[2], y2=da.bbox[3]),
-                    is_digital_annotation_match=True,
-                    handwriting_or_text_clarity=99.0,
-                    association_clarity=85.0,
-                    symbol_clarity=100.0,
-                    uncertainty_reason="Fallback from PyMuPDF digital annotation because AI returned 0 comments; verify category.",
-                )
-            )
+    # Reconcile ALL genuine PyMuPDF digital annotations colour-independently so missed green/black/blue
+    # comments are recovered safely into Pending Review instead of being dropped when AI found other comments.
+    merged_candidates = _reconcile_missed_digital_annotations(list(parsed_resp.candidates), page_meta.digital_annotations)
 
     created_count = 0
     excluded_count = 0
     uncertain_count = 0
     duplicate_count = 0
-    seen_texts: list[str] = []
+    seen_entries: list[tuple[str, tuple[float, float, float, float]]] = []
 
     for cand in merged_candidates:
         rx1, ry1, rx2, ry2, digital_match = _refine_candidate_bbox(cand, page_meta.digital_annotations)
+        cand_bbox = (rx1, ry1, rx2, ry2)
         cand = cand.model_copy(
             update={
                 "bbox": BoundingBoxSchema(x1=rx1, y1=ry1, x2=rx2, y2=ry2),
@@ -501,11 +638,22 @@ def _process_single_page(
             }
         )
         raw_txt = cand.original_comment_transcription.strip()
-        is_dup = any(fuzz.token_sort_ratio(raw_txt.lower(), prev.lower()) >= 92.0 for prev in seen_texts) if raw_txt else False
+        # Location-aware deduplication: catch near-duplicate extraction of the same comment
+        # while preserving distinct identical short tags (e.g. multiple '8"' corrections at different valves).
+        is_dup = False
+        if raw_txt:
+            low_txt = raw_txt.lower()
+            for prev_txt, prev_bbox in seen_entries:
+                sim = fuzz.token_sort_ratio(low_txt, prev_txt)
+                dist = _bbox_distance(cand_bbox, prev_bbox)
+                iou = _bbox_iou(cand_bbox, prev_bbox)
+                if (sim >= 88.0 and (dist <= 0.12 or iou >= 0.25)) or (len(low_txt) >= 25 and sim >= 94.0):
+                    is_dup = True
+                    break
         if is_dup:
             duplicate_count += 1
         elif raw_txt:
-            seen_texts.append(raw_txt)
+            seen_entries.append((raw_txt.lower(), cand_bbox))
 
         matched_cat = _match_active_category(db, cand.error_category, cand.error_code, profile_key=profile_key)
         cat_threshold = (
@@ -523,18 +671,34 @@ def _process_single_page(
             reviewer_name=cand.reviewer_name,
         )
 
+        # Colour is a SUPPORTING SIGNAL, never an automatic exclusion of genuine/actionable comments!
         sem_cls = cand.semantic_classification
-        is_actionable = cand.is_actionable_error and cand.is_genuine_comment
-        effective_genuine = cand.is_genuine_comment
+        text_has_action_intent = _has_actionable_review_intent(raw_txt)
+        is_actionable = (cand.is_actionable_error and cand.is_genuine_comment) or (
+            cand.is_genuine_comment and text_has_action_intent
+        )
+        effective_genuine = cand.is_genuine_comment or (
+            text_has_action_intent
+            and cand.candidate_type not in ("Original drawing content", "Title or heading", "Legend or original engineering symbol", "Review status/stamp")
+        )
         if det_colour and not colour_res.conflict_detected:
-            if colour_res.semantic_classification == "Checked / No action required" and not cand.is_actionable_error:
+            if (
+                colour_res.semantic_classification == "Checked / No action required"
+                and not cand.is_actionable_error
+                and not cand.is_genuine_comment
+                and not text_has_action_intent
+            ):
                 sem_cls = "Checked / No action required"
                 is_actionable = False
                 effective_genuine = False
-            elif colour_res.semantic_classification == "Removal instruction" and colour_res.requires_action and cand.is_genuine_comment:
+            elif colour_res.semantic_classification == "Removal instruction" and colour_res.requires_action and effective_genuine:
                 sem_cls = "Removal instruction"
                 is_actionable = True
-        if sem_cls in ("Checked / No action required", "Review status", "Original drawing content"):
+        if sem_cls == "Checked / No action required" and (effective_genuine and text_has_action_intent):
+            # Override colour-based "checked" label when the comment itself asks for action/verification
+            sem_cls = "Actionable correction"
+            is_actionable = True
+        elif sem_cls in ("Checked / No action required", "Review status", "Original drawing content") and not text_has_action_intent:
             is_actionable = False
             effective_genuine = False
 
@@ -559,12 +723,22 @@ def _process_single_page(
         )
         hist_sim = sim_hits[0]["similarity"] if sim_hits else 0.0
 
+        # Per-candidate visual markup evidence (instead of page-level coloured region presence)
+        cx, cy = _bbox_center(cand_bbox)
+        cand_has_visual_evidence = bool(
+            det_colour
+            or any(
+                item["bbox"][0] <= cx <= item["bbox"][2] and item["bbox"][1] <= cy <= item["bbox"][3]
+                for item in colored_regions_info
+            )
+        )
+
         eval_res = evaluate_candidate_confidence(
             candidate=cand,
             drawing_number=page_row.drawing_number,
             matched_category=matched_cat,
             is_digital_exact=cand.is_digital_annotation_match,
-            has_colored_markup_evidence=len(colored_regions) > 0,
+            has_colored_markup_evidence=cand_has_visual_evidence,
             historical_similarity_score=hist_sim,
             is_duplicate_unresolved=is_dup,
             threshold=float(cat_threshold),

@@ -41,14 +41,24 @@ def evaluate_candidate_confidence(
         "element_association": 0.15,
     }
 
+    markup_low_for_score = (candidate.markup_type or "").lower()
+    has_structural_markup = any(
+        k in markup_low_for_score
+        for k in ("callout", "arrow", "leader", "box", "enclosure", "cloud", "circle", "strikethrough", "replacement", "cross")
+    )
+    has_strong_visual_or_context = (
+        has_colored_markup_evidence
+        or has_structural_markup
+        or (candidate.association_clarity >= 85.0 and candidate.handwriting_or_text_clarity >= 80.0)
+    )
     if not candidate.is_genuine_comment or candidate.candidate_type != "Genuine reviewer comment":
         genuine_score = 35.0
     elif is_digital_exact:
         genuine_score = 96.0
-    elif has_colored_markup_evidence:
+    elif has_strong_visual_or_context:
         genuine_score = 92.0
     else:
-        genuine_score = 84.0
+        genuine_score = 86.0
 
     raw_text = candidate.original_comment_transcription.strip()
     if "[UNREADABLE" in raw_text.upper():

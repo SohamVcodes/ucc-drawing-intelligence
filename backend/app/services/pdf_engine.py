@@ -47,6 +47,15 @@ class PageMetadata:
     digital_annot_count: int
     raw_text_snippet: str
     digital_annotations: list[DigitalAnnotationCandidate] = field(default_factory=list)
+    has_embedded_images: bool = False
+
+
+@dataclass
+class ContextTextBlock:
+    text: str
+    bbox: tuple[float, float, float, float]
+    font_colour: str = ""
+    score: float = 0.0
 
 
 def classify_paper_size(w_pt: float, h_pt: float) -> str:
@@ -118,7 +127,9 @@ def _classify_digital_annotation(annot_type: str, author: str, content: str, col
         return "Highlight Only"
     alnum_only = re.sub(r"[^A-Za-z0-9]", "", stripped)
     if not alnum_only:
-        if colour in ("Red", "Blue", "Orange", "Yellow") and any(sym in stripped for sym in ('"', "'", "±", "Ø", "°", "?")):
+        # Colour-independent: keep meaningful short markup symbols regardless of ink colour
+        # (filter bare uncoloured punctuation such as standalone '"')
+        if colour and colour != "White" and any(sym in stripped for sym in ('"', "'", "±", "Ø", "°", "?")):
             return "Short Markup Tag"
         return "Punctuation / Symbol Fragment"
     if len(stripped) <= 2 or len(alnum_only) <= 2:
@@ -149,7 +160,8 @@ def inspect_document_pages(file_path: Path, file_ext: str) -> list[PageMetadata]
             w_pt, h_pt = float(rect.width), float(rect.height)
             txt = page.get_text("text").strip()
             images = page.get_images(full=False)
-            is_scanned = len(txt) < 80 and len(images) > 0
+            has_embedded_images = len(images) > 0
+            is_scanned = len(txt) < 80 and has_embedded_images
 
             rot_mat = page.rotation_matrix
             annots_list: list[DigitalAnnotationCandidate] = []
@@ -178,11 +190,9 @@ def inspect_document_pages(file_path: Path, file_ext: str) -> list[PageMetadata]
                 if not content:
                     if annot_type not in graphical_types:
                         continue
-                    # Capture non-empty colored graphical markups (strikethroughs, circles, clouds, boxes, ink marks)
-                    # while keeping green checkmarks compact in count
-                    if c_name == "Green" and graphical_added >= 10:
-                        continue
-                    if graphical_added >= 35:
+                    # Capture graphical markups colour-independently (boxes, clouds, arrows, strikethroughs, ink marks)
+                    # without suppressing green/black/other-coloured markups
+                    if graphical_added >= 80:
                         continue
                     pad_pt = 6.0 if annot_type in ("Line", "StrikeOut", "Ink") else 4.0
                     probe_rect = fitz.Rect(
@@ -220,8 +230,9 @@ def inspect_document_pages(file_path: Path, file_ext: str) -> list[PageMetadata]
                     orientation="Landscape" if w_pt >= h_pt else "Portrait",
                     is_scanned=is_scanned, text_length=len(txt),
                     digital_annot_count=len(annots_list),
-                    raw_text_snippet=" ".join(txt.split())[:800],
+                    raw_text_snippet=" ".join(txt.split())[:1200],
                     digital_annotations=annots_list,
+                    has_embedded_images=has_embedded_images,
                 )
             )
     return pages_meta
@@ -323,15 +334,15 @@ def sample_bbox_dominant_colour(image_path: Path, bbox: tuple[float, float, floa
 
 
 def detect_colored_markup_regions_with_colours(
-    image_path: Path, max_regions: int = 24
+    image_path: Path, max_regions: int = 32
 ) -> list[dict]:
-    """Detect colored markup regions (including small single-char symbols & thin strikethroughs)."""
+    """Detect coloured markup regions across ALL hues (Red, Green, Blue, Orange, Yellow, Cyan, Other) as supporting visual hints."""
     img = cv2.imread(str(image_path))
     if img is None:
         return []
     h, w = img.shape[:2]
     hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
-    mask = cv2.inRange(hsv, np.array([0, 42, 40]), np.array([180, 255, 255]))
+    mask = cv2.inRange(hsv, np.array([0, 40, 35]), np.array([180, 255, 255]))
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (11, 9))
     dilated = cv2.dilate(mask, kernel, iterations=2)
     contours, _ = cv2.findContours(dilated, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -347,8 +358,8 @@ def detect_colored_markup_regions_with_colours(
             roi_hsv = hsv[y : y + bh, x : x + bw]
             nz = roi_hsv[roi_mask > 0]
             col_label = _dominant_colour_from_hsv_pixels(nz) or "Other"
-            # Slightly boost score for high-priority non-green markups in ordering so large green ticks don't crowd small red edits
-            weight = float(area) * (2.5 if col_label in ("Red", "Orange", "Blue") else 1.0)
+            # Mildly prioritize Red as a strong indicator without starving Green/Blue/Cyan/Yellow/Other markups
+            weight = float(area) * (1.25 if col_label == "Red" else 1.0)
             boxes.append(
                 (
                     weight,
@@ -366,12 +377,131 @@ def detect_colored_markup_regions(image_path: Path, max_regions: int = 18) -> li
     return [item["bbox"] for item in detect_colored_markup_regions_with_colours(image_path, max_regions=max_regions)]
 
 
+_REVIEW_INTENT_PATTERN = re.compile(
+    r"\b(please|verify|check|confirm|update|change|revise|modify|correct|wrong|missing|add|added|remove|delete|"
+    r"replace|rearrange|eliminat\w*|interfer\w*|clash\w*|should\s+be|need\s+to|needs?\s+\w+|no\s+need|"
+    r"just\s+show|show\s+\w+|refer|see\s+[a-z0-9]|hold|per\s+\w+|suggest\w*|recommend\w*|clarif\w*|"
+    r"comment|depac|risa|bom|scope|summary|pipe\s+scops?|sizing|size\s+to|as\s+per|note\s*:|question|"
+    r"can\s+be|could\s+be|instead|move|shift|align|fix|issue|error|typo|tbd|later)\b|\?",
+    re.IGNORECASE,
+)
+
+
+def _int_rgb_to_colour_name(color_int: int) -> str:
+    """Convert PyMuPDF 24-bit integer span color (0xRRGGBB) to canonical colour name."""
+    from backend.app.services.colour_engine import classify_pdf_rgb
+
+    r = ((color_int >> 16) & 0xFF) / 255.0
+    g = ((color_int >> 8) & 0xFF) / 255.0
+    b = (color_int & 0xFF) / 255.0
+    return classify_pdf_rgb((r, g, b))
+
+
+def extract_contextual_text_blocks(
+    file_path: Path,
+    file_ext: str,
+    page_number: int,
+    max_blocks: int = 60,
+) -> list[ContextTextBlock]:
+    """
+    Colour-independently scan ALL digital PDF text blocks across the entire page
+    (margins, corners, title block, and interior) and prioritize comment-like,
+    instructional, cross-reference, coloured, or margin text blocks so the AI
+    never misses black/green/blue/other-coloured notes outside the first 500 chars.
+    """
+    if file_ext.lower().lstrip(".") != "pdf" or not file_path.exists():
+        return []
+
+    fitz.TOOLS.mupdf_display_errors(False)
+    candidates: list[ContextTextBlock] = []
+    seen_texts: set[str] = set()
+    try:
+        with fitz.open(file_path) as doc:
+            if page_number < 1 or page_number > len(doc):
+                return []
+            page = doc[page_number - 1]
+            rect = page.rect
+            w_pt, h_pt = float(rect.width), float(rect.height)
+            if w_pt <= 0 or h_pt <= 0:
+                return []
+            rot_mat = page.rotation_matrix
+            data = page.get_text("dict")
+            for block in data.get("blocks", []):
+                if block.get("type") != 0:
+                    continue
+                lines_txt: list[str] = []
+                colour_counts: dict[str, int] = {}
+                for line in block.get("lines", []):
+                    l_parts: list[str] = []
+                    for span in line.get("spans", []):
+                        st = (span.get("text") or "").strip()
+                        if not st:
+                            continue
+                        l_parts.append(st)
+                        c_name = _int_rgb_to_colour_name(int(span.get("color", 0) or 0))
+                        if c_name:
+                            colour_counts[c_name] = colour_counts.get(c_name, 0) + len(st)
+                    if l_parts:
+                        lines_txt.append(" ".join(l_parts))
+                full_txt = " ".join(lines_txt).strip()
+                if len(full_txt) < 3:
+                    continue
+                # Skip pure CAD grid/number tokens
+                alnum = re.sub(r"[^A-Za-z0-9]", "", full_txt)
+                if len(alnum) <= 2:
+                    continue
+                upper = full_txt.upper()
+                if upper in {"YES", "NO", "REV", "DETAIL", "SECTION", "TYP", "NOTE", "NOTES", "SHEET"}:
+                    continue
+                norm_key = re.sub(r"\s+", " ", full_txt.lower())[:120]
+                if norm_key in seen_texts:
+                    continue
+                seen_texts.add(norm_key)
+
+                br = fitz.Rect(block["bbox"]) * rot_mat
+                nx1 = max(0.0, min(1.0, (float(br.x0) - float(rect.x0)) / w_pt))
+                ny1 = max(0.0, min(1.0, (float(br.y0) - float(rect.y0)) / h_pt))
+                nx2 = max(0.0, min(1.0, (float(br.x1) - float(rect.x0)) / w_pt))
+                ny2 = max(0.0, min(1.0, (float(br.y1) - float(rect.y0)) / h_pt))
+
+                dom_colour = max(colour_counts.items(), key=lambda kv: kv[1])[0] if colour_counts else ""
+                # Context-based priority score (colour is a gentle supporting signal, never required)
+                score = 0.0
+                if _REVIEW_INTENT_PATTERN.search(full_txt):
+                    score += 5.0
+                if re.match(r"^\d+[\)\.]\s+", full_txt):
+                    score += 2.0
+                if dom_colour and dom_colour not in ("Black", "White", ""):
+                    score += 2.0
+                if dom_colour == "Red":
+                    score += 1.0
+                # Slightly boost longer explanatory prose and margin/top/bottom notes
+                if 20 <= len(full_txt) <= 350:
+                    score += 1.5
+                if nx1 <= 0.10 or nx2 >= 0.90 or ny1 <= 0.10 or ny2 >= 0.90:
+                    score += 1.0
+                if score >= 2.0:
+                    candidates.append(
+                        ContextTextBlock(
+                            text=full_txt[:220],
+                            bbox=(round(nx1, 3), round(ny1, 3), round(nx2, 3), round(ny2, 3)),
+                            font_colour=dom_colour,
+                            score=score,
+                        )
+                    )
+    except Exception:
+        return []
+
+    candidates.sort(key=lambda b: (b.score, len(b.text)), reverse=True)
+    return candidates[:max_blocks]
+
+
 def run_supporting_ocr(image_path: Path) -> str:
     if not _TESSERACT_AVAILABLE:
         return ""
     try:
         text = pytesseract.image_to_string(Image.open(image_path))
-        return " ".join(text.split())[:1500]
+        return " ".join(text.split())[:3000]
     except Exception:
         return ""
 
@@ -382,10 +512,16 @@ def extract_markup_crops(
     document_id: int,
     page_number: int,
     max_crops: int = 4,
+    extra_regions: list[tuple[float, float, float, float]] | None = None,
 ) -> list[tuple[str, Path]]:
-    """Save zoomed crops of top colored/markup regions + title block redlines for multi-scale inspection."""
-    if not regions:
-        return []
+    """Save zoomed crops of top visual/colour regions, uncoloured digital annotation regions, and title block."""
+    combined_regions: list[tuple[float, float, float, float]] = list(regions or [])
+    if extra_regions:
+        for ex in extra_regions:
+            ecx, ecy = (ex[0] + ex[2]) / 2.0, (ex[1] + ex[3]) / 2.0
+            if not any(r[0] <= ecx <= r[2] and r[1] <= ecy <= r[3] for r in combined_regions):
+                combined_regions.append(ex)
+
     img = cv2.imread(str(image_path))
     if img is None:
         return []
@@ -395,18 +531,23 @@ def extract_markup_crops(
     crops: list[tuple[str, Path]] = []
 
     # Independently check bottom-right Title Block & Revision Block quadrant for redlines/edits
-    # (small red character/date edits can be omitted if top-N OpenCV regions are dominated by large highlights)
+    # (colour-independent: include when coloured markups OR extra annotation regions fall in title block)
     tb_y1, tb_x1 = int(h * 0.72), int(w * 0.56)
     tb_slice = img[tb_y1:h, tb_x1:w]
     has_tb_color = False
     if tb_slice.size > 0:
         tb_hsv = cv2.cvtColor(tb_slice, cv2.COLOR_BGR2HSV)
-        tb_mask = cv2.inRange(tb_hsv, np.array([0, 55, 45]), np.array([180, 255, 255]))
+        tb_mask = cv2.inRange(tb_hsv, np.array([0, 50, 40]), np.array([180, 255, 255]))
         has_tb_color = int(cv2.countNonZero(tb_mask)) >= 80
+    has_tb_annot = any(r[2] >= 0.56 and r[3] >= 0.72 for r in (extra_regions or []))
+    include_tb = has_tb_color or has_tb_annot
 
-    top_limit = max(1, max_crops - (1 if has_tb_color else 0))
+    if not combined_regions and not include_tb:
+        return []
 
-    for idx, (x1, y1, x2, y2) in enumerate(regions[:top_limit], start=1):
+    top_limit = max(1, max_crops - (1 if include_tb else 0)) if combined_regions else 0
+
+    for idx, (x1, y1, x2, y2) in enumerate(combined_regions[:top_limit], start=1):
         pad_x = int(max(40, (x2 - x1) * w * 0.15))
         pad_y = int(max(40, (y2 - y1) * h * 0.15))
         px1 = max(0, int(x1 * w) - pad_x)
@@ -420,7 +561,7 @@ def extract_markup_crops(
         cv2.imwrite(str(out_path), crop)
         crops.append((f"Region {idx} bbox=({x1:.2f},{y1:.2f},{x2:.2f},{y2:.2f})", out_path))
 
-    if has_tb_color:
+    if include_tb:
         tx1, ty1, tx2, ty2 = 0.56, 0.72, 1.0, 1.0
         px1, py1, px2, py2 = int(tx1 * w), int(ty1 * h), w, h
         if px2 - px1 >= 40 and py2 - py1 >= 40:
@@ -446,10 +587,10 @@ def extract_quadrant_crops(
     crop_dir = RENDER_CACHE_DIR / f"doc_{document_id}" / "crops"
     crop_dir.mkdir(parents=True, exist_ok=True)
     quads = [
-        ("Quadrant Top-Left", 0.0, 0.0, 0.54, 0.54),
-        ("Quadrant Top-Right", 0.46, 0.0, 1.0, 0.54),
-        ("Quadrant Bottom-Left", 0.0, 0.46, 0.54, 1.0),
-        ("Quadrant Bottom-Right", 0.46, 0.46, 1.0, 1.0),
+        ("Quadrant Top-Left", 0.0, 0.0, 0.55, 0.55),
+        ("Quadrant Top-Right", 0.45, 0.0, 1.0, 0.55),
+        ("Quadrant Bottom-Left", 0.0, 0.45, 0.55, 1.0),
+        ("Quadrant Bottom-Right", 0.45, 0.45, 1.0, 1.0),
     ]
     out: list[tuple[str, Path]] = []
     for idx, (label, x1, y1, x2, y2) in enumerate(quads, start=1):
