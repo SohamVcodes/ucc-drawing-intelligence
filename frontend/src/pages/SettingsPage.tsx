@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
-import { Eye, EyeOff, KeyRound, RefreshCw, Save } from "lucide-react";
+import { ChevronDown, ChevronRight, Eye, EyeOff, KeyRound, RefreshCw, Save, ShieldAlert } from "lucide-react";
 import { api } from "../api/client";
+import { useAuth } from "../context/AuthContext";
 import { AppSettings } from "../types";
 
 const FALLBACK_GEMINI_OPTIONS = [
@@ -14,6 +15,7 @@ const FALLBACK_GEMINI_OPTIONS = [
 ];
 
 export const SettingsPage: React.FC = () => {
+  const { setUser } = useAuth();
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [disciplines, setDisciplines] = useState<any[]>([]);
   const [geminiModels, setGeminiModels] = useState<string[]>(FALLBACK_GEMINI_OPTIONS);
@@ -22,7 +24,20 @@ export const SettingsPage: React.FC = () => {
   const [newApiKey, setNewApiKey] = useState("");
   const [showKey, setShowKey] = useState(false);
   const [msg, setMsg] = useState("");
+  const [err, setErr] = useState("");
+  const [saving, setSaving] = useState(false);
   const [scopeText, setScopeText] = useState("");
+  const [showAdminReset, setShowAdminReset] = useState(false);
+  const [resetForm, setResetForm] = useState({
+    current_password: "",
+    new_full_name: "",
+    new_email: "",
+    new_password: "",
+    confirm_password: "",
+    confirm_phrase: "",
+  });
+  const [resetErr, setResetErr] = useState("");
+  const [resettingAdmin, setResettingAdmin] = useState(false);
 
   const refreshModels = async () => {
     setRefreshingModels(true);
@@ -52,41 +67,100 @@ export const SettingsPage: React.FC = () => {
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    const payload: any = {
-      auto_approval_threshold: settings.auto_approval_threshold,
-      discipline_thresholds: settings.discipline_thresholds,
-      confidence_weights: settings.confidence_weights,
-      ai_provider: settings.ai_provider,
-      gemini_model: settings.gemini_model,
-      ollama_base_url: settings.ollama_base_url,
-      ollama_model: settings.ollama_model,
-      cloud_consent_required: settings.cloud_consent_required,
-      retention_days: settings.retention_days,
-      scope_options: scopeText.split("\n").map((s) => s.trim()).filter(Boolean),
-    };
-    if (newApiKey.trim()) {
-      payload.gemini_api_key = newApiKey.trim();
+    setMsg("");
+    setErr("");
+    setSaving(true);
+    try {
+      const payload: any = {
+        auto_approval_threshold: settings.auto_approval_threshold,
+        discipline_thresholds: settings.discipline_thresholds,
+        confidence_weights: settings.confidence_weights,
+        ai_provider: settings.ai_provider,
+        gemini_model: settings.gemini_model,
+        ollama_base_url: settings.ollama_base_url,
+        ollama_model: settings.ollama_model,
+        cloud_consent_required: true,
+        retention_days: settings.retention_days,
+        scope_options: scopeText.split("\n").map((s) => s.trim()).filter(Boolean),
+      };
+      if (newApiKey.trim()) {
+        payload.gemini_api_key = newApiKey.trim();
+      }
+      const updated = await api.updateSettings(payload);
+      setSettings(updated);
+      setScopeText((updated.scope_options || []).join("\n"));
+      setNewApiKey("");
+      setShowKey(false);
+      setMsg(payload.gemini_api_key ? "Updated Gemini API key in backend .env and saved settings." : "Saved configuration settings.");
+      if (payload.gemini_api_key) {
+        refreshModels();
+      }
+    } catch (error: any) {
+      setErr(error?.message || "Failed to save settings.");
+    } finally {
+      setSaving(false);
     }
-    const updated = await api.updateSettings(payload);
-    setSettings(updated);
-    setNewApiKey("");
-    setShowKey(false);
-    setMsg(payload.gemini_api_key ? "Updated Gemini API key in backend .env and saved settings." : "Saved configuration settings.");
   };
 
   const handleUpdateKeyOnly = async () => {
     if (!newApiKey.trim()) return;
-    const updated = await api.updateSettings({ gemini_api_key: newApiKey.trim() });
-    setSettings(updated);
-    setNewApiKey("");
-    setShowKey(false);
-    setMsg(`Updated Gemini API key in backend .env (${updated.api_key_masked}).`);
-    refreshModels();
+    setMsg("");
+    setErr("");
+    try {
+      const updated = await api.updateSettings({ gemini_api_key: newApiKey.trim() });
+      setSettings(updated);
+      setNewApiKey("");
+      setShowKey(false);
+      setMsg(`Updated Gemini API key in backend .env (${updated.api_key_masked}).`);
+      refreshModels();
+    } catch (error: any) {
+      setErr(error?.message || "Failed to update Gemini API key.");
+    }
   };
 
   const handleCleanup = async () => {
-    const res = await api.cleanupExpiredDocuments();
-    setMsg(`Retention cleanup complete (${res.retention_days}d): removed ${res.deleted_documents} expired document(s).`);
+    setMsg("");
+    setErr("");
+    try {
+      const res = await api.cleanupExpiredDocuments();
+      setMsg(`Retention cleanup complete (${res.retention_days}d): removed ${res.deleted_documents} expired document(s).`);
+    } catch (error: any) {
+      setErr(error?.message || "Failed to run retention cleanup.");
+    }
+  };
+
+  const handleResetAdminCredentials = async () => {
+    setResetErr("");
+    if (resetForm.new_password.length < 8) {
+      setResetErr("New password must be at least 8 characters.");
+      return;
+    }
+    if (resetForm.new_password !== resetForm.confirm_password) {
+      setResetErr("New password and confirm password do not match.");
+      return;
+    }
+    if (resetForm.confirm_phrase.trim() !== "RESET ADMIN") {
+      setResetErr("Type RESET ADMIN exactly to confirm.");
+      return;
+    }
+    if (!window.confirm("Replace the current Admin credentials and sign out now? Employees and uploaded drawings will not be affected.")) {
+      return;
+    }
+    setResettingAdmin(true);
+    try {
+      await api.adminResetCredentials({
+        current_password: resetForm.current_password,
+        new_full_name: resetForm.new_full_name,
+        new_email: resetForm.new_email,
+        new_password: resetForm.new_password,
+        confirm_phrase: resetForm.confirm_phrase.trim(),
+      });
+      setUser(null);
+    } catch (error: any) {
+      setResetErr(error?.message || "Failed to reset admin credentials.");
+    } finally {
+      setResettingAdmin(false);
+    }
   };
 
   return (
@@ -99,6 +173,7 @@ export const SettingsPage: React.FC = () => {
       </div>
 
       {msg && <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs">{msg}</div>}
+      {err && <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 text-xs">{err}</div>}
 
       <div className="bg-white rounded-xl border border-slate-200 p-4 space-y-4 text-xs shadow-xs">
         <h2 className="text-sm font-semibold text-slate-800">AI Provider & Model Configuration</h2>
@@ -234,15 +309,6 @@ export const SettingsPage: React.FC = () => {
           </label>
         </div>
 
-        <label className="flex items-center gap-2">
-          <input
-            type="checkbox"
-            checked={settings.cloud_consent_required}
-            onChange={(e) => setSettings({ ...settings, cloud_consent_required: e.target.checked })}
-          />
-          Require explicit user cloud-processing confirmation before sending drawings to Gemini API
-        </label>
-
         <label className="block space-y-1">
           <span className="text-slate-600">Scope of Work Options (one per line)</span>
           <textarea
@@ -303,14 +369,126 @@ export const SettingsPage: React.FC = () => {
           </div>
         </div>
 
-        <div className="flex flex-wrap gap-3 pt-2">
-          <button type="submit" className="px-4 py-2 rounded-lg bg-blue-600 text-white font-semibold hover:bg-blue-700 inline-flex items-center gap-1.5">
-            <Save className="w-4 h-4" /> Save Settings
+        <div className="flex flex-wrap items-center gap-3 pt-2">
+          <button
+            type="submit"
+            disabled={saving}
+            className="px-4 py-2 rounded-lg bg-blue-600 text-white font-semibold hover:bg-blue-700 disabled:opacity-50 inline-flex items-center gap-1.5"
+          >
+            <Save className="w-4 h-4" /> {saving ? "Saving..." : "Save Settings"}
           </button>
           <button type="button" onClick={handleCleanup} className="px-4 py-2 rounded-lg bg-slate-100 text-slate-700 font-semibold hover:bg-slate-200">
             Run Retention Cleanup Now
           </button>
+          {msg && <span className="text-xs font-medium text-emerald-700">{msg}</span>}
+          {err && <span className="text-xs font-medium text-rose-700">{err}</span>}
         </div>
+      </div>
+
+      {/* Collapsed Danger Zone: Transfer / Reset Admin Credentials */}
+      <div className="bg-white rounded-xl border border-slate-200 shadow-xs text-xs overflow-hidden">
+        <button
+          type="button"
+          onClick={() => {
+            setShowAdminReset((v) => !v);
+            setResetErr("");
+          }}
+          className="w-full px-4 py-3 flex items-center justify-between text-left hover:bg-slate-50 transition-colors"
+        >
+          <span className="inline-flex items-center gap-2 font-semibold text-slate-700">
+            <ShieldAlert className="w-4 h-4 text-rose-600" />
+            Advanced Admin Security (Reset / Transfer Admin Credentials)
+          </span>
+          {showAdminReset ? <ChevronDown className="w-4 h-4 text-slate-400" /> : <ChevronRight className="w-4 h-4 text-slate-400" />}
+        </button>
+
+        {showAdminReset && (
+          <div className="px-4 pb-4 pt-2 border-t border-slate-200 bg-rose-50/40 space-y-3">
+            <p className="text-slate-600">
+              Updates the Admin account name, email, and password and signs out all Admin sessions.{" "}
+              <strong>Registered employees, department join codes, uploaded drawings, and counts are preserved.</strong>
+            </p>
+            {resetErr && (
+              <div className="p-2.5 rounded-lg bg-rose-100 border border-rose-300 text-rose-800">{resetErr}</div>
+            )}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <label className="space-y-1">
+                <span className="text-slate-700 font-medium">Current Admin Password</span>
+                <input
+                  type="password"
+                  value={resetForm.current_password}
+                  onChange={(e) => setResetForm({ ...resetForm, current_password: e.target.value })}
+                  className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-slate-700 font-medium">New Admin Full Name</span>
+                <input
+                  type="text"
+                  value={resetForm.new_full_name}
+                  onChange={(e) => setResetForm({ ...resetForm, new_full_name: e.target.value })}
+                  placeholder="e.g. New UCC Admin"
+                  className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-slate-700 font-medium">New Admin Email</span>
+                <input
+                  type="email"
+                  value={resetForm.new_email}
+                  onChange={(e) => setResetForm({ ...resetForm, new_email: e.target.value })}
+                  placeholder="newadmin@ucc.com"
+                  className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-slate-700 font-medium">New Admin Password (min 8 chars)</span>
+                <input
+                  type="password"
+                  value={resetForm.new_password}
+                  onChange={(e) => setResetForm({ ...resetForm, new_password: e.target.value })}
+                  className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-slate-700 font-medium">Confirm New Password</span>
+                <input
+                  type="password"
+                  value={resetForm.confirm_password}
+                  onChange={(e) => setResetForm({ ...resetForm, confirm_password: e.target.value })}
+                  className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-slate-700 font-medium">
+                  Type <code className="px-1 py-0.5 bg-rose-100 rounded text-rose-800">RESET ADMIN</code> to confirm
+                </span>
+                <input
+                  type="text"
+                  value={resetForm.confirm_phrase}
+                  onChange={(e) => setResetForm({ ...resetForm, confirm_phrase: e.target.value })}
+                  placeholder="RESET ADMIN"
+                  className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white font-mono"
+                />
+              </label>
+            </div>
+            <button
+              type="button"
+              onClick={handleResetAdminCredentials}
+              disabled={
+                resettingAdmin ||
+                !resetForm.current_password ||
+                !resetForm.new_full_name.trim() ||
+                !resetForm.new_email.trim() ||
+                !resetForm.new_password ||
+                resetForm.confirm_phrase.trim() !== "RESET ADMIN"
+              }
+              className="px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 disabled:opacity-40 text-white font-semibold"
+            >
+              {resettingAdmin ? "Resetting Admin..." : "Reset Admin Credentials & Sign Out"}
+            </button>
+          </div>
+        )}
       </div>
     </form>
   );

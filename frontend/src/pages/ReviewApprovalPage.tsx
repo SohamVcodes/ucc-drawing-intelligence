@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { Check, Edit3, ExternalLink, GitMerge, Plus, RotateCcw, X } from "lucide-react";
 import { api } from "../api/client";
-import { CandidateItem, ErrorCategoryItem, ProjectItem } from "../types";
+import { CandidateItem, DocumentItem, ErrorCategoryItem, ProjectItem } from "../types";
 import { StatusBadge } from "../components/StatusBadge";
 
 const FILTER_TABS = [
@@ -21,10 +21,9 @@ export const ReviewApprovalPage: React.FC<{
   const [candidates, setCandidates] = useState<CandidateItem[]>([]);
   const [categories, setCategories] = useState<ErrorCategoryItem[]>([]);
   const [projects, setProjects] = useState<ProjectItem[]>([]);
-  const [disciplines, setDisciplines] = useState<any[]>([]);
+  const [documents, setDocuments] = useState<DocumentItem[]>([]);
   const [statusFilter, setStatusFilter] = useState<string>("All");
-  const [projectFilter, setProjectFilter] = useState<string>("");
-  const [disciplineFilter, setDisciplineFilter] = useState<string>("");
+  const [documentFilter, setDocumentFilter] = useState<string>("");
   const [search, setSearch] = useState<string>("");
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
   const [editing, setEditing] = useState<CandidateItem | null>(null);
@@ -43,21 +42,20 @@ export const ReviewApprovalPage: React.FC<{
   const [msg, setMsg] = useState("");
 
   const load = async () => {
-    const [cands, cats, projs, discs] = await Promise.all([
+    const [cands, cats, projs, docs] = await Promise.all([
       api.listCandidates({
         status: statusFilter,
-        project_id: projectFilter || undefined,
-        discipline: disciplineFilter || undefined,
+        document_id: documentFilter || undefined,
         search,
       }),
       api.listCategories(false),
       api.listProjects(),
-      api.listDisciplines(),
+      api.listDocuments(),
     ]);
     setCandidates(cands);
     setCategories(cats);
     setProjects(projs);
-    setDisciplines(discs);
+    setDocuments(docs);
     if (cats.length && !manualForm.error_category_name) {
       setManualForm((f) => ({ ...f, error_category_name: cats[0].name }));
     }
@@ -69,7 +67,7 @@ export const ReviewApprovalPage: React.FC<{
 
   useEffect(() => {
     load();
-  }, [statusFilter, projectFilter, disciplineFilter]);
+  }, [statusFilter, documentFilter]);
 
   const handleAction = async (id: number, action: string, extra?: any) => {
     await api.reviewCandidate(id, { action, ...extra });
@@ -170,20 +168,16 @@ export const ReviewApprovalPage: React.FC<{
         </div>
         <div className="flex flex-wrap gap-2 text-xs">
           <select
-            value={projectFilter}
-            onChange={(e) => setProjectFilter(e.target.value)}
-            className="px-2 py-1 border border-slate-300 rounded-lg bg-white"
+            value={documentFilter}
+            onChange={(e) => setDocumentFilter(e.target.value)}
+            className="px-2 py-1 border border-slate-300 rounded-lg bg-white max-w-60"
           >
-            <option value="">All Projects</option>
-            {projects.map((p) => <option key={p.id} value={p.id}>{p.plant_name}</option>)}
-          </select>
-          <select
-            value={disciplineFilter}
-            onChange={(e) => setDisciplineFilter(e.target.value)}
-            className="px-2 py-1 border border-slate-300 rounded-lg bg-white"
-          >
-            <option value="">All Disciplines</option>
-            {disciplines.map((d) => <option key={d.id} value={d.name}>{d.name}</option>)}
+            <option value="">All files</option>
+            {documents.map((d) => (
+              <option key={d.id} value={d.id}>
+                {d.file_name}
+              </option>
+            ))}
           </select>
           <input
             placeholder="Search comment, drawing #, category..."
@@ -199,23 +193,23 @@ export const ReviewApprovalPage: React.FC<{
       </div>
 
       {/* Table */}
-      <div className="bg-white rounded-xl border border-slate-200 overflow-x-auto shadow-xs">
-        <table className="w-full text-xs text-left">
+      <div className="bg-white rounded-xl border border-slate-200 overflow-hidden shadow-xs">
+        <table className="w-full table-fixed text-xs text-left">
           <thead className="bg-slate-50 text-slate-600 border-b border-slate-200">
             <tr>
-              <th className="px-3 py-2">
+              <th className="w-8 px-2 py-2">
                 <input
                   type="checkbox"
                   checked={candidates.length > 0 && selectedIds.length === candidates.length}
                   onChange={(e) => setSelectedIds(e.target.checked ? candidates.map((c) => c.id) : [])}
                 />
               </th>
-              <th className="px-3 py-2">Drawing / Page</th>
-              <th className="px-3 py-2">Original Comment (Verbatim)</th>
-              <th className="px-3 py-2">Category & Code</th>
-              <th className="px-3 py-2">AI Indicator</th>
-              <th className="px-3 py-2">Status</th>
-              <th className="px-3 py-2 text-right">Actions</th>
+              <th className="w-[16%] px-2 py-2">Drawing / Page</th>
+              <th className="w-[30%] px-2 py-2">Original Comment (Verbatim)</th>
+              <th className="w-[19%] px-2 py-2">Category &amp; Code</th>
+              <th className="w-[8%] px-2 py-2">AI Indicator</th>
+              <th className="w-[14%] px-2 py-2">Status</th>
+              <th className="w-[116px] px-2 py-2 text-right">Actions</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100">
@@ -223,8 +217,8 @@ export const ReviewApprovalPage: React.FC<{
               <tr><td colSpan={7} className="px-4 py-8 text-center text-slate-400">No candidates match this filter.</td></tr>
             ) : (
               candidates.map((c) => (
-                <tr key={c.id} className="hover:bg-slate-50/70">
-                  <td className="px-3 py-2">
+                <tr key={c.id} className="hover:bg-slate-50/70 align-top">
+                  <td className="px-2 py-2">
                     <input
                       type="checkbox"
                       checked={selectedIds.includes(c.id)}
@@ -235,11 +229,11 @@ export const ReviewApprovalPage: React.FC<{
                       }
                     />
                   </td>
-                  <td className="px-3 py-2 whitespace-nowrap">
+                  <td className="px-2 py-2 break-words">
                     <div className="font-semibold text-slate-800">{c.drawing_number}</div>
-                    <div className="text-slate-500">p.{c.page_number} · {c.engineering_discipline}</div>
+                    <div className="text-[11px] text-slate-500">p.{c.page_number} · {c.engineering_discipline}</div>
                   </td>
-                  <td className="px-3 py-2 max-w-md">
+                  <td className="px-2 py-2 break-words">
                     <div className="text-slate-900 font-medium">{c.original_comment}</div>
                     <div className="flex flex-wrap gap-1 mt-1 text-[10px]">
                       {c.profile_key && (
@@ -257,14 +251,14 @@ export const ReviewApprovalPage: React.FC<{
                       <div className="text-[11px] text-amber-700 mt-0.5">{c.uncertainty_reason}</div>
                     )}
                   </td>
-                  <td className="px-3 py-2 whitespace-nowrap">
-                    <span className="inline-flex items-center px-2 py-0.5 rounded bg-amber-50 border border-amber-300 text-amber-950 font-semibold">
+                  <td className="px-2 py-2 break-words">
+                    <span className="inline-flex items-center px-2 py-0.5 rounded bg-amber-50 border border-amber-300 text-amber-950 font-semibold text-[11px] leading-snug">
                       {c.error_code ? `#${c.error_code} ` : ""}{c.error_category_name}
                     </span>
                   </td>
-                  <td className="px-3 py-2 font-semibold">{c.overall_confidence}%</td>
-                  <td className="px-3 py-2 whitespace-nowrap"><StatusBadge status={c.approval_status} /></td>
-                  <td className="px-3 py-2 text-right whitespace-nowrap space-x-1">
+                  <td className="px-2 py-2 font-semibold">{c.overall_confidence}%</td>
+                  <td className="px-2 py-2"><StatusBadge status={c.approval_status} /></td>
+                  <td className="px-2 py-2 text-right whitespace-nowrap space-x-1">
                     <button onClick={() => handleAction(c.id, "approve")} className="p-1 bg-emerald-50 text-emerald-700 rounded hover:bg-emerald-100" title="Approve">
                       <Check className="w-3.5 h-3.5" />
                     </button>

@@ -1,8 +1,20 @@
 const BASE = "/api";
 
+let onUnauthorizedHandler: (() => void) | null = null;
+
+export function setUnauthorizedHandler(fn: (() => void) | null) {
+  onUnauthorizedHandler = fn;
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${BASE}${path}`, init);
+  const res = await fetch(`${BASE}${path}`, {
+    credentials: "include",
+    ...init,
+  });
   if (!res.ok) {
+    if (res.status === 401 && !path.startsWith("/auth/")) {
+      onUnauthorizedHandler?.();
+    }
     let detail = `HTTP ${res.status}`;
     try {
       const data = await res.json();
@@ -16,6 +28,67 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  getSetupStatus: () =>
+    request<{ needs_admin_setup: boolean; departments: string[] }>(
+      "/auth/setup-status",
+      { cache: "no-store" }
+    ),
+  getMe: () => request<{ user: any; departments: string[] }>("/auth/me"),
+  login: (payload: { email: string; password: string }) =>
+    request<{ user: any }>("/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  signup: (payload: { full_name: string; email: string; password: string; department: string }) =>
+    request<{ user: any }>("/auth/signup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  bootstrapAdmin: (payload: { full_name: string; email: string; password: string }) =>
+    request<{ user: any }>("/auth/bootstrap-admin", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  logout: () => request<{ ok: boolean }>("/auth/logout", { method: "POST" }),
+
+  adminListUsers: () => request<any[]>("/admin/users"),
+  adminCreateUser: (payload: any) =>
+    request<any>("/admin/users", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  adminUpdateUser: (userId: number, payload: any) =>
+    request<any>(`/admin/users/${userId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  adminDeleteUser: (userId: number) => request<any>(`/admin/users/${userId}`, { method: "DELETE" }),
+  adminRevokeSessions: (userId: number) =>
+    request<any>(`/admin/users/${userId}/revoke-sessions`, { method: "POST" }),
+  adminListJoinCodes: () => request<any[]>("/admin/join-codes"),
+  adminSetJoinCode: (department: string, payload: { join_code?: string; generate?: boolean }) =>
+    request<any>(`/admin/join-codes/${encodeURIComponent(department)}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  adminResetCredentials: (payload: {
+    current_password: string;
+    new_full_name: string;
+    new_email: string;
+    new_password: string;
+    confirm_phrase: string;
+  }) =>
+    request<{ ok: boolean; email: string; full_name: string }>("/admin/reset-credentials", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
   getDashboard: () => request<any>("/dashboard"),
   listProjects: () => request<any[]>("/projects"),
   createProject: (payload: any) =>

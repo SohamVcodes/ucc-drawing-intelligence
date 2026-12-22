@@ -35,6 +35,28 @@ for _d in (DATA_DIR, UPLOAD_DIR, EXPORT_DIR, RENDER_CACHE_DIR):
     _d.mkdir(parents=True, exist_ok=True)
 
 
+# Canonical 7 UCC engineering departments
+UCC_DEPARTMENTS: tuple[str, ...] = (
+    "Electrical Engineering",
+    "Piping Engineering",
+    "Pipe Support Engineering",
+    "Structural & Physical Design",
+    "System Engineering",
+    "GPD",
+    "Plakon",
+)
+
+DEPARTMENT_JOIN_CODE_ENV_MAP: dict[str, str] = {
+    "Electrical Engineering": "DEPT_CODE_ELECTRICAL",
+    "Piping Engineering": "DEPT_CODE_PIPING",
+    "Pipe Support Engineering": "DEPT_CODE_PIPE_SUPPORT",
+    "Structural & Physical Design": "DEPT_CODE_STRUCTURAL",
+    "System Engineering": "DEPT_CODE_SYSTEM",
+    "GPD": "DEPT_CODE_GPD",
+    "Plakon": "DEPT_CODE_PLAKON",
+}
+
+
 @dataclass
 class Settings:
     gemini_api_key: str
@@ -44,6 +66,13 @@ class Settings:
     ollama_model: str
     database_url: str
     default_auto_approval_threshold: float
+    cors_origins: list[str]
+    cookie_secure: bool
+    session_ttl_days: int
+    admin_email: str
+    admin_password: str
+    admin_name: str
+    dept_join_codes: dict[str, str]
 
 
 def get_settings(override_env: bool = True) -> Settings:
@@ -53,6 +82,23 @@ def get_settings(override_env: bool = True) -> Settings:
         rel = db_url.replace("sqlite:///./", "")
         db_url = f"sqlite:///{(BASE_DIR / rel).as_posix()}"
 
+    raw_origins = os.getenv(
+        "CORS_ORIGINS",
+        "http://localhost:5173,http://127.0.0.1:5173,http://localhost:8000,http://127.0.0.1:8000",
+    )
+    cors_origins = [o.strip() for o in raw_origins.split(",") if o.strip()]
+    cookie_secure = os.getenv("COOKIE_SECURE", "false").strip().lower() in {"1", "true", "yes"}
+    try:
+        session_ttl_days = max(1, int(os.getenv("SESSION_TTL_DAYS", "7").strip() or "7"))
+    except ValueError:
+        session_ttl_days = 7
+
+    dept_join_codes: dict[str, str] = {}
+    for dept_name, env_key in DEPARTMENT_JOIN_CODE_ENV_MAP.items():
+        val = os.getenv(env_key, "").strip()
+        if val:
+            dept_join_codes[dept_name] = val
+
     return Settings(
         gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
         gemini_model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash").strip() or "gemini-3.5-flash",
@@ -61,6 +107,13 @@ def get_settings(override_env: bool = True) -> Settings:
         ollama_model=os.getenv("OLLAMA_MODEL", "gemma4:latest").strip(),
         database_url=db_url,
         default_auto_approval_threshold=float(os.getenv("DEFAULT_AUTO_APPROVAL_THRESHOLD", "90")),
+        cors_origins=cors_origins,
+        cookie_secure=cookie_secure,
+        session_ttl_days=session_ttl_days,
+        admin_email=os.getenv("ADMIN_EMAIL", "").strip().lower(),
+        admin_password=os.getenv("ADMIN_PASSWORD", "").strip(),
+        admin_name=os.getenv("ADMIN_NAME", "UCC Administrator").strip() or "UCC Administrator",
+        dept_join_codes=dept_join_codes,
     )
 
 

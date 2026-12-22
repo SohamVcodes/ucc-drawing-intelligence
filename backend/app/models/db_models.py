@@ -86,6 +86,7 @@ class Document(Base):
     checker_override = Column(String(120), nullable=True)
     processing_status = Column(String(40), default="Uploaded")
     cloud_consent_confirmed = Column(Boolean, default=False)
+    uploaded_by_user_id = Column(Integer, nullable=True)
     created_at = Column(DateTime(timezone=True), default=_utcnow)
 
     project = relationship("Project", back_populates="documents")
@@ -382,6 +383,7 @@ class ExportHistory(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     project_id = Column(Integer, ForeignKey("projects.id", ondelete="SET NULL"), nullable=True)
+    department = Column(String(120), default="", index=True)
     export_format = Column(String(40), nullable=False)  # detailed | simple | pending_draft
     file_name = Column(String(255), nullable=False)
     file_path = Column(String(500), nullable=False)
@@ -454,3 +456,43 @@ class MarkupColourRule(Base):
     created_at = Column(DateTime(timezone=True), default=_utcnow)
 
     profile = relationship("MarkupColourProfile", back_populates="rules")
+
+
+class User(Base):
+    __tablename__ = "users"
+
+    id = Column(Integer, primary_key=True, index=True)
+    full_name = Column(String(120), nullable=False)
+    email = Column(String(255), unique=True, nullable=False, index=True)
+    password_hash = Column(String(255), nullable=False)
+    role = Column(String(24), nullable=False, default="member", index=True)  # member | admin
+    department = Column(String(120), nullable=True, index=True)  # exact 7 dept names for member; None for admin
+    is_active = Column(Boolean, default=True, nullable=False)
+    created_at = Column(DateTime(timezone=True), default=_utcnow)
+    last_login_at = Column(DateTime(timezone=True), nullable=True)
+
+    sessions = relationship("UserSession", back_populates="user", cascade="all, delete-orphan")
+
+
+class UserSession(Base):
+    __tablename__ = "user_sessions"
+
+    id = Column(Integer, primary_key=True, index=True)
+    token_hash = Column(String(128), unique=True, nullable=False, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    revoked = Column(Boolean, default=False, nullable=False)
+    created_at = Column(DateTime(timezone=True), default=_utcnow)
+
+    user = relationship("User", back_populates="sessions")
+
+
+class DepartmentJoinCode(Base):
+    __tablename__ = "department_join_codes"
+
+    id = Column(Integer, primary_key=True, index=True)
+    department = Column(String(120), unique=True, nullable=False, index=True)
+    code_hash = Column(String(255), nullable=False)
+    code_preview = Column(String(32), default="")  # e.g. "AB...9F" masked preview only
+    updated_by = Column(String(120), default="System")
+    updated_at = Column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)

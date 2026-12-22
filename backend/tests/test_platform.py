@@ -22,6 +22,7 @@ from sqlalchemy.orm import sessionmaker
 from backend.app.ai.base import AIAuthError, AIRateLimitError, ProviderCallResult
 from backend.app.ai.gemini_provider import GeminiProvider
 from backend.app.ai.ollama_provider import OllamaGemmaProvider
+from backend.app.core.auth import get_current_user, hash_secret
 from backend.app.core.config import (
     BASE_DIR,
     GPD_TEMPLATE_PATH,
@@ -45,6 +46,7 @@ from backend.app.models.db_models import (
     Project,
     ReviewEvent,
     SymbolReference,
+    User,
 )
 from backend.app.schemas.schemas import AICandidateExtraction, AIPageAnalysisResponse, BoundingBoxSchema
 from backend.app.services.analytics_service import compute_analytics
@@ -69,6 +71,18 @@ from backend.app.services.pdf_engine import (
 )
 from backend.app.services.seed_service import seed_database
 from sample_generator import ensure_synthetic_samples_exist
+
+
+def _fake_admin_user() -> User:
+    return User(
+        id=999,
+        full_name="Test Admin",
+        email="admin@test.local",
+        password_hash="not-used",
+        role="admin",
+        department=None,
+        is_active=True,
+    )
 
 
 @pytest.fixture()
@@ -542,6 +556,7 @@ def test_end_to_end_vertical_slice_api(temp_db, tmp_path, monkeypatch):
     )
 
     try:
+        app.dependency_overrides[get_current_user] = _fake_admin_user
         with patch("backend.app.services.job_runner._build_provider", return_value=mock_provider):
             client = TestClient(app)
 
@@ -670,6 +685,7 @@ def test_direct_single_and_zip_upload_without_project_creation(temp_db, tmp_path
     zip_buf.seek(0)
 
     try:
+        app.dependency_overrides[get_current_user] = _fake_admin_user
         client = TestClient(app)
         # 1. Single PDF direct upload (no project creation step needed)
         with open(pdf_path, "rb") as fh:
@@ -1088,6 +1104,7 @@ def test_colour_conventions_exclusion_conflicts_and_override(tmp_path):
         assert exp_hist.record_count == 1
 
         # Engineer manually overrides green item via Convert to Actionable -> routes to Pending Review, then Approves
+        app.dependency_overrides[get_current_user] = _fake_admin_user
         client = TestClient(app)
         r_conv = client.patch(f"/api/candidates/{green_cand.id}/review", json={"action": "convert_to_actionable"})
         assert r_conv.status_code == 200
@@ -1120,6 +1137,7 @@ def test_duplicate_job_prevention_and_immediate_cancel(tmp_path, monkeypatch):
             s.close()
 
     app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_current_user] = _fake_admin_user
     sample_pdf, _, _ = ensure_synthetic_samples_exist()
     try:
         client = TestClient(app)
@@ -1189,6 +1207,7 @@ def test_api_limit_quota_exhaustion_alert_and_fast_stop(tmp_path, monkeypatch):
             s.close()
 
     app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_current_user] = _fake_admin_user
     sample_pdf, _, _ = ensure_synthetic_samples_exist()
     try:
         client = TestClient(app)
@@ -1500,6 +1519,7 @@ def test_analytics_6_filters_frequency_order_and_excel_parity(temp_db, tmp_path,
             s.close()
 
     app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_current_user] = _fake_admin_user
     try:
         client = TestClient(app)
 
@@ -1742,5 +1762,149 @@ def test_fresh_pc_seed_and_excel_fallback_without_templates(tmp_path, monkeypatc
         assert "Repetitive Error Summary" in wb.sheetnames
         assert wb["Repetitive Error Summary"].cell(10, 4).value == 1
     finally:
+        db.close()
+        engine.dispose()
+
+
+def test_department_auth_join_codes_and_isolation(tmp_path, monkeypatch):
+    import backend.app.routers.api as api_mod
+    import backend.app.services.excel_service as excel_mod
+    import backend.app.services.pdf_engine as pdf_mod
+
+    monkeypatch.setattr(api_mod, "UPLOAD_DIR", tmp_path / "uploads")
+    monkeypatch.setattr(excel_mod, "EXPORT_DIR", tmp_path / "exports")
+    monkeypatch.setattr(pdf_mod, "RENDER_CACHE_DIR", tmp_path / "renders")
+
+    db_file = tmp_path / "auth_test.db"
+    engine = create_engine(f"sqlite:///{db_file.as_posix()}", connect_args={"check_same_thread": False})
+    TestingSession = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    Base.metadata.create_all(bind=engine)
+    db = TestingSession()
+    seed_database(db)
+
+    def override_get_db():
+        s = TestingSession()
+        try:
+            yield s
+        finally:
+            s.close()
+
+    app.dependency_overrides.clear()
+    app.dependency_overrides[get_db] = override_get_db
+    sample_pdf, _, _ = ensure_synthetic_samples_exist()
+
+    try:
+        anon = TestClient(app)
+        # 1. Unauthenticated access to protected routes returns 401
+        assert anon.get("/api/dashboard").status_code == 401
+        assert anon.get("/api/documents").status_code == 401
+        assert anon.get("/api/settings").status_code == 401
+        assert anon.get("/api/auth/setup-status").json()["needs_admin_setup"] is True
+
+        # 2. Bootstrap initial Admin account (succeeds once, then locks)
+        admin_client = TestClient(app)
+        r_boot = admin_client.post(
+            "/api/auth/bootstrap-admin",
+            json={"full_name": "Chief Admin", "email": "admin@ucc.test", "password": "AdminPassword123!"},
+        )
+        assert r_boot.status_code == 200
+        assert r_boot.json()["user"]["role"] == "admin"
+        assert anon.get("/api/auth/setup-status").json()["needs_admin_setup"] is False
+        assert anon.post(
+            "/api/auth/bootstrap-admin",
+            json={"full_name": "Hacker", "email": "bad@ucc.test", "password": "BadPassword123!"},
+        ).status_code == 403
+
+        # 3. Signup with invalid department fails with 400
+        bad_signup = anon.post(
+            "/api/auth/signup",
+            json={
+                "full_name": "Invalid Dept",
+                "email": "wrong@ucc.test",
+                "password": "Password123!",
+                "department": "Nonexistent Dept",
+            },
+        )
+        assert bad_signup.status_code == 400
+
+        # 4. Signup by selecting department directly creates isolated department members
+        elec_client = TestClient(app)
+        r_elec = elec_client.post(
+            "/api/auth/signup",
+            json={
+                "full_name": "Elec Eng",
+                "email": "elec@ucc.test",
+                "password": "Password123!",
+                "department": "Electrical Engineering",
+            },
+        )
+        assert r_elec.status_code == 200
+        assert r_elec.json()["user"]["department"] == "Electrical Engineering"
+
+        gpd_client = TestClient(app)
+        r_gpd = gpd_client.post(
+            "/api/auth/signup",
+            json={
+                "full_name": "GPD Eng",
+                "email": "gpd@ucc.test",
+                "password": "Password123!",
+                "department": "GPD",
+            },
+        )
+        assert r_gpd.status_code == 200
+        assert r_gpd.json()["user"]["department"] == "GPD"
+
+        # 6. Cross-department upload, view, download, analytics, export, and admin restrictions
+        with open(sample_pdf, "rb") as fh:
+            up_elec = elec_client.post(
+                "/api/upload",
+                files={"files": ("E-101_panel.pdf", fh, "application/pdf")},
+                data={"cloud_consent": "false"},
+            )
+        assert up_elec.status_code == 200
+        elec_doc_id = up_elec.json()["uploaded"][0]["id"]
+
+        with open(sample_pdf, "rb") as fh:
+            up_gpd = gpd_client.post(
+                "/api/upload",
+                files={"files": ("1-200_part.pdf", fh, "application/pdf")},
+                data={"cloud_consent": "false"},
+            )
+        assert up_gpd.status_code == 200
+        gpd_doc_id = up_gpd.json()["uploaded"][0]["id"]
+
+        # Members only list their own documents
+        assert [d["id"] for d in elec_client.get("/api/documents").json()] == [elec_doc_id]
+        assert [d["id"] for d in gpd_client.get("/api/documents").json()] == [gpd_doc_id]
+        # Admin sees BOTH departments
+        assert {d["id"] for d in admin_client.get("/api/documents").json()} == {elec_doc_id, gpd_doc_id}
+
+        # Direct access across departments returns 403
+        assert elec_client.get(f"/api/documents/{gpd_doc_id}/file").status_code == 403
+        assert elec_client.get(f"/api/documents/{gpd_doc_id}/pages").status_code == 403
+        assert elec_client.delete(f"/api/documents/{gpd_doc_id}").status_code == 403
+        assert elec_client.get("/api/analytics", params={"department": "GPD"}).status_code == 403
+        assert elec_client.post("/api/exports/preview", json={"department": "GPD", "export_format": "gpd"}).status_code == 403
+        assert elec_client.get("/api/history/gpd-repetitive").status_code == 403
+
+        # Members cannot access Admin or Settings APIs
+        assert elec_client.get("/api/settings").status_code == 403
+        assert elec_client.get("/api/admin/users").status_code == 403
+        assert elec_client.get("/api/admin/join-codes").status_code == 403
+
+        # Admin can revoke member's session and it immediately fails with 401
+        elec_user_id = r_elec.json()["user"]["id"]
+        assert admin_client.post(f"/api/admin/users/{elec_user_id}/revoke-sessions").status_code == 200
+        assert elec_client.get("/api/auth/me").status_code == 401
+
+        # Member can log back in with password
+        assert elec_client.post("/api/auth/login", json={"email": "elec@ucc.test", "password": "Password123!"}).status_code == 200
+        assert elec_client.get("/api/auth/me").status_code == 200
+
+        # Admin can view all users and settings
+        assert len(admin_client.get("/api/admin/users").json()) == 3
+        assert admin_client.get("/api/settings").status_code == 200
+    finally:
+        app.dependency_overrides.clear()
         db.close()
         engine.dispose()

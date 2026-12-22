@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
-import { Database, FileText, Files, Trash2 } from "lucide-react";
+import { FileText, Files, Trash2 } from "lucide-react";
 import { api } from "../api/client";
+import { useAuth } from "../context/AuthContext";
 import { DocumentItem, NavSection } from "../types";
 import { ApiLimitAlert, ApiLimitAlertData } from "../components/ApiLimitAlert";
 
@@ -8,22 +9,9 @@ export const ProjectSetupPage: React.FC<{
   onNavigate: (s: NavSection) => void;
   onSelectDocForExtraction: (docId: number) => void;
 }> = ({ onNavigate, onSelectDocForExtraction }) => {
+  const { isAdmin } = useAuth();
   const [documents, setDocuments] = useState<DocumentItem[]>([]);
   const [disciplines, setDisciplines] = useState<any[]>([]);
-  const [localDataset, setLocalDataset] = useState<{
-    available: boolean;
-    path: string;
-    new_dataset_path?: string;
-    files: any[];
-  }>({
-    available: false,
-    path: "",
-    new_dataset_path: "",
-    files: [],
-  });
-  const [datasetSource, setDatasetSource] = useState<"all" | "original" | "new">("all");
-  const [selectedFolder, setSelectedFolder] = useState<string>("All");
-  const [cloudConsent, setCloudConsent] = useState<boolean>(true);
   const [dragSingle, setDragSingle] = useState<boolean>(false);
   const [dragBatch, setDragBatch] = useState<boolean>(false);
   const [uploading, setUploading] = useState<boolean>(false);
@@ -32,18 +20,17 @@ export const ProjectSetupPage: React.FC<{
   const [apiLimitAlert, setApiLimitAlert] = useState<ApiLimitAlertData | null>(null);
   const [statusMsg, setStatusMsg] = useState<string>("");
   const [errorMsg, setErrorMsg] = useState<string>("");
+  const [justUploadedIds, setJustUploadedIds] = useState<number[]>([]);
 
-  const loadAll = async (src: "all" | "original" | "new" = datasetSource) => {
+  const loadAll = async () => {
     setErrorMsg("");
-    const [docsRes, discsRes, dsRes, jobsRes] = await Promise.allSettled([
+    const [docsRes, discsRes, jobsRes] = await Promise.allSettled([
       api.listDocuments(),
       api.listDisciplines(),
-      api.listLocalDatasetFiles(src),
       api.listJobs(),
     ]);
     if (docsRes.status === "fulfilled") setDocuments(docsRes.value);
     if (discsRes.status === "fulfilled") setDisciplines(discsRes.value);
-    if (dsRes.status === "fulfilled") setLocalDataset(dsRes.value);
     if (jobsRes.status === "fulfilled") {
       setApiLimitAlert(jobsRes.value.api_limit_alert || null);
       const map: Record<number, any> = {};
@@ -55,7 +42,7 @@ export const ProjectSetupPage: React.FC<{
       setActiveDocJobs(map);
     }
 
-    const firstErr = [docsRes, discsRes, dsRes].find((r) => r.status === "rejected") as PromiseRejectedResult | undefined;
+    const firstErr = [docsRes, discsRes].find((r) => r.status === "rejected") as PromiseRejectedResult | undefined;
     if (firstErr) setErrorMsg(firstErr.reason?.message || "Failed to load data.");
   };
 
@@ -68,7 +55,7 @@ export const ProjectSetupPage: React.FC<{
         document_id: d.id,
         page_start: 1,
         page_end: d.page_count,
-        cloud_consent_confirmed: cloudConsent || d.cloud_consent_confirmed,
+        cloud_consent_confirmed: true,
         dpi: 0,
       });
       onSelectDocForExtraction(d.id);
@@ -93,8 +80,8 @@ export const ProjectSetupPage: React.FC<{
   };
 
   useEffect(() => {
-    loadAll(datasetSource);
-  }, [datasetSource]);
+    loadAll();
+  }, []);
 
   const handleSingleUpload = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
@@ -102,8 +89,16 @@ export const ProjectSetupPage: React.FC<{
     setUploading(true);
     setStatusMsg("Uploading & inspecting drawing with PyMuPDF...");
     try {
-      const res = await api.uploadDrawings([files[0]], cloudConsent);
-      setStatusMsg(`Uploaded '${res.uploaded[0]?.file_name}' (${res.uploaded[0]?.page_count} page(s)).`);
+      const res = await api.uploadDrawings([files[0]], true);
+      const uploadedIds = (res.uploaded || []).map((u: any) => u.id).filter(Boolean);
+      if (isAdmin && uploadedIds.length > 0) {
+        setJustUploadedIds(uploadedIds);
+      }
+      setStatusMsg(
+        isAdmin
+          ? `Uploaded '${res.uploaded[0]?.file_name}' (${res.uploaded[0]?.page_count} page(s)). Please select the appropriate Engineering Department below.`
+          : `Uploaded '${res.uploaded[0]?.file_name}' (${res.uploaded[0]?.page_count} page(s)).`
+      );
       await loadAll();
     } catch (err: any) {
       setErrorMsg(err.message);
@@ -119,8 +114,16 @@ export const ProjectSetupPage: React.FC<{
     setUploading(true);
     setStatusMsg("Uploading & unpacking drawing package...");
     try {
-      const res = await api.uploadDrawings(files, cloudConsent);
-      setStatusMsg(`Uploaded ${res.uploaded.length} drawing(s) successfully.`);
+      const res = await api.uploadDrawings(files, true);
+      const uploadedIds = (res.uploaded || []).map((u: any) => u.id).filter(Boolean);
+      if (isAdmin && uploadedIds.length > 0) {
+        setJustUploadedIds(uploadedIds);
+      }
+      setStatusMsg(
+        isAdmin
+          ? `Uploaded ${res.uploaded.length} drawing(s) successfully. Please select the appropriate Engineering Department for the highlighted file(s) below.`
+          : `Uploaded ${res.uploaded.length} drawing(s) successfully.`
+      );
       await loadAll();
     } catch (err: any) {
       setErrorMsg(err.message);
@@ -129,25 +132,6 @@ export const ProjectSetupPage: React.FC<{
       setUploading(false);
     }
   };
-
-  const handleImportLocalFile = async (relPath: string) => {
-    setErrorMsg("");
-    setStatusMsg(`Attaching ${relPath}...`);
-    try {
-      const res = await api.importLocalFileDirect(relPath, cloudConsent);
-      setStatusMsg(`Attached '${res.file_name}' (${res.page_count} page(s), detected: ${res.detected_discipline}).`);
-      await loadAll();
-    } catch (err: any) {
-      setErrorMsg(err.message);
-      setStatusMsg("");
-    }
-  };
-
-  const folders = ["All", ...Array.from(new Set(localDataset.files.map((f) => f.folder)))];
-  const visibleDatasetFiles =
-    selectedFolder === "All"
-      ? localDataset.files
-      : localDataset.files.filter((f) => f.folder === selectedFolder);
 
   return (
     <div className="space-y-6">
@@ -163,19 +147,6 @@ export const ProjectSetupPage: React.FC<{
       )}
       {statusMsg && <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs">{statusMsg}</div>}
       {errorMsg && <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 text-xs">{errorMsg}</div>}
-
-      <label className="flex items-start gap-2 p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
-        <input
-          type="checkbox"
-          checked={cloudConsent}
-          onChange={(e) => setCloudConsent(e.target.checked)}
-          className="mt-0.5"
-        />
-        <span>
-          <strong>Cloud AI Processing Disclosure:</strong> I confirm authorization to transmit uploaded drawing
-          pages to the configured Gemini API when extraction starts (or switch to Ollama in Settings for local processing).
-        </span>
-      </label>
 
       {/* Two Upload Options: Single PDF vs Multiple PDFs / ZIP Package */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
@@ -251,8 +222,15 @@ export const ProjectSetupPage: React.FC<{
 
       {/* Uploaded Drawings Table */}
       <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-xs space-y-3">
-        <div className="text-sm font-semibold text-slate-800">
-          Uploaded Drawings ({documents.length})
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="text-sm font-semibold text-slate-800">
+            Uploaded Drawings ({documents.length})
+          </div>
+          {isAdmin && justUploadedIds.length > 0 && (
+            <div className="px-3 py-1.5 rounded-lg bg-amber-50 border border-amber-300 text-amber-900 text-xs font-medium">
+              Please select or confirm the <strong>Engineering Department</strong> for the highlighted file(s) below.
+            </div>
+          )}
         </div>
         {documents.length === 0 ? (
           <div className="text-xs text-slate-400 py-6 text-center border border-slate-100 rounded-lg">
@@ -271,10 +249,22 @@ export const ProjectSetupPage: React.FC<{
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {documents.map((d) => (
-                  <tr key={d.id}>
+                {documents.map((d) => {
+                  const needsDeptPrompt = isAdmin && justUploadedIds.includes(d.id);
+                  return (
+                  <tr
+                    key={d.id}
+                    className={needsDeptPrompt ? "bg-amber-50/80 ring-1 ring-inset ring-amber-300" : undefined}
+                  >
                     <td className="px-3 py-2">
-                      <div className="font-medium text-slate-800">{d.file_name}</div>
+                      <div className="flex items-center gap-2">
+                        <span className="font-medium text-slate-800">{d.file_name}</span>
+                        {needsDeptPrompt && (
+                          <span className="px-1.5 py-0.5 rounded bg-amber-200 text-amber-950 text-[10px] font-semibold">
+                            New
+                          </span>
+                        )}
+                      </div>
                       {(d.folder_contract_hint || d.folder_wo_hint || d.folder_ecr_hint) && (
                         <div className="text-[11px] text-slate-500 flex flex-wrap gap-2 mt-0.5">
                           {d.folder_contract_hint && <span>Contract: <strong>{d.folder_contract_hint}</strong></span>}
@@ -285,19 +275,32 @@ export const ProjectSetupPage: React.FC<{
                     </td>
                     <td className="px-3 py-2">{d.page_count}</td>
                     <td className="px-3 py-2">
-                      <select
-                        value={d.confirmed_discipline || d.detected_discipline}
-                        onChange={async (e) => {
-                          await api.updateDocument(d.id, { confirmed_discipline: e.target.value });
-                          await loadAll();
-                        }}
-                        className="px-2 py-1 border border-slate-300 rounded text-xs"
-                      >
-                        <option value="Unknown">Unknown (Confirm)</option>
-                        {disciplines.map((disc) => (
-                          <option key={disc.id} value={disc.name}>{disc.name}</option>
-                        ))}
-                      </select>
+                      <div className="flex flex-col gap-1">
+                        <select
+                          value={d.confirmed_discipline || d.detected_discipline}
+                          disabled={!isAdmin}
+                          onChange={async (e) => {
+                            await api.updateDocument(d.id, { confirmed_discipline: e.target.value });
+                            setJustUploadedIds((prev) => prev.filter((id) => id !== d.id));
+                            await loadAll();
+                          }}
+                          className={`px-2 py-1 border rounded text-xs disabled:bg-slate-100 disabled:text-slate-700 ${
+                            needsDeptPrompt
+                              ? "border-amber-500 ring-2 ring-amber-300 bg-white font-semibold text-slate-900"
+                              : "border-slate-300"
+                          }`}
+                        >
+                          <option value="Unknown">Unknown (Confirm)</option>
+                          {disciplines.map((disc) => (
+                            <option key={disc.id} value={disc.name}>{disc.name}</option>
+                          ))}
+                        </select>
+                        {needsDeptPrompt && (
+                          <span className="text-[10px] font-medium text-amber-800">
+                            Select department for this file
+                          </span>
+                        )}
+                      </div>
                     </td>
                     <td className="px-3 py-2">
                       {d.processing_status === "API Limit Reached" || d.processing_status === "API Key Error" ? (
@@ -339,6 +342,7 @@ export const ProjectSetupPage: React.FC<{
                       <button
                         onClick={async () => {
                           await api.deleteDocument(d.id);
+                          setJustUploadedIds((prev) => prev.filter((id) => id !== d.id));
                           await loadAll();
                         }}
                         className="p-1 text-rose-600 hover:bg-rose-50 rounded"
@@ -348,91 +352,8 @@ export const ProjectSetupPage: React.FC<{
                       </button>
                     </td>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </div>
-
-      {/* Local ./UCC_DATASET/ & ./ucc new dataset(gpd and pipe support)/ Browser */}
-      <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-xs space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2 text-sm font-semibold text-slate-800">
-            <Database className="w-4 h-4 text-indigo-600" /> Local UCC Dataset Browser
-          </div>
-          <div className="flex flex-wrap items-center gap-3 text-xs">
-            <div className="flex items-center gap-1.5">
-              <span className="text-slate-500">Dataset:</span>
-              <select
-                value={datasetSource}
-                onChange={(e) => {
-                  setSelectedFolder("All");
-                  setDatasetSource(e.target.value as "all" | "original" | "new");
-                }}
-                className="px-2.5 py-1 border border-slate-300 rounded-lg"
-              >
-                <option value="all">All Datasets</option>
-                <option value="original">Original (UCC_DATASET)</option>
-                <option value="new">2026 Pipe Support & GPD</option>
-              </select>
-            </div>
-            <div className="flex items-center gap-1.5">
-              <span className="text-slate-500">Folder:</span>
-              <select
-                value={selectedFolder}
-                onChange={(e) => setSelectedFolder(e.target.value)}
-                className="px-2.5 py-1 border border-slate-300 rounded-lg"
-              >
-                {folders.map((f) => (
-                  <option key={f} value={f}>{f}</option>
-                ))}
-              </select>
-            </div>
-          </div>
-        </div>
-        {!localDataset.available ? (
-          <div className="text-xs text-rose-600">
-            Dataset directory missing at: <code>{localDataset.path}</code>
-          </div>
-        ) : (
-          <div className="max-h-64 overflow-y-auto border border-slate-200 rounded-lg">
-            <table className="w-full text-xs text-left">
-              <thead className="bg-slate-50 text-slate-600 sticky top-0 border-b border-slate-200">
-                <tr>
-                  <th className="px-3 py-2">Folder / Path</th>
-                  <th className="px-3 py-2">File Name</th>
-                  <th className="px-3 py-2">Suggested Profile & Metadata</th>
-                  <th className="px-3 py-2">Size</th>
-                  <th className="px-3 py-2 text-right">Action</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {visibleDatasetFiles.map((f) => (
-                  <tr key={f.relative_path}>
-                    <td className="px-3 py-1.5 text-slate-600 max-w-[220px] truncate" title={f.display_path || f.folder}>
-                      {f.folder}
-                    </td>
-                    <td className="px-3 py-1.5 font-medium text-slate-800">{f.file_name}</td>
-                    <td className="px-3 py-1.5 text-[11px] text-slate-600">
-                      <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-medium mr-1">
-                        {f.suggested_profile || "GENERAL"}
-                      </span>
-                      {f.folder_contract_hint && <span className="mr-1">C:{f.folder_contract_hint}</span>}
-                      {f.folder_wo_hint && <span className="mr-1">WO:{f.folder_wo_hint}</span>}
-                      {f.folder_ecr_hint && <span>ECR:{f.folder_ecr_hint}</span>}
-                    </td>
-                    <td className="px-3 py-1.5">{f.size_mb} MB</td>
-                    <td className="px-3 py-1.5 text-right">
-                      <button
-                        onClick={() => handleImportLocalFile(f.relative_path)}
-                        className="px-2.5 py-1 rounded bg-slate-800 text-white hover:bg-slate-700"
-                      >
-                        Load File
-                      </button>
-                    </td>
-                  </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>

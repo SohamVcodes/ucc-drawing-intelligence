@@ -76,6 +76,9 @@ export const PdfAnnotationViewer: React.FC<PdfAnnotationViewerProps> = ({
   const [canvasDims, setCanvasDims] = useState<{ w: number; h: number }>({ w: 800, h: 560 });
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string>("");
+  const [isPanning, setIsPanning] = useState<boolean>(false);
+  const panStateRef = useRef<{ startX: number; startY: number; scrollLeft: number; scrollTop: number } | null>(null);
+  const pageFlipCooldownRef = useRef<number>(0);
 
   const isPdf = fileExt.toLowerCase() === "pdf";
   const effectiveImageMode = !isPdf || renderMode === "pymupdf";
@@ -107,7 +110,7 @@ export const PdfAnnotationViewer: React.FC<PdfAnnotationViewerProps> = ({
     }
     let cancelled = false;
     setLoading(true);
-    const task = pdfjsLib.getDocument(fileUrl);
+    const task = pdfjsLib.getDocument({ url: fileUrl, withCredentials: true });
     task.promise
       .then((doc) => {
         if (!cancelled) {
@@ -291,6 +294,66 @@ export const PdfAnnotationViewer: React.FC<PdfAnnotationViewerProps> = ({
   }, [selectedCandidateId, focusRequestSeq, currentPage, canvasDims.w, canvasDims.h, rotation]);
 
   const pageCandidates = candidates.filter((c) => c.page_number === currentPage);
+
+  // Mouse-wheel zoom (Ctrl/Cmd + Wheel) & multi-page boundary scroll
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        const delta = e.deltaY < 0 ? 0.15 : -0.15;
+        setZoom((z) => Math.min(5.0, Math.max(0.5, +(z + delta).toFixed(2))));
+        return;
+      }
+      if (pageCount > 1 && Math.abs(e.deltaY) >= Math.abs(e.deltaX)) {
+        const now = Date.now();
+        if (now - pageFlipCooldownRef.current < 450) return;
+        const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 2;
+        const atTop = el.scrollTop <= 2;
+        if (e.deltaY > 0 && atBottom && currentPage < pageCount) {
+          pageFlipCooldownRef.current = now;
+          onPageChange(currentPage + 1);
+          requestAnimationFrame(() => el.scrollTo({ top: 0 }));
+        } else if (e.deltaY < 0 && atTop && currentPage > 1) {
+          pageFlipCooldownRef.current = now;
+          onPageChange(currentPage - 1);
+          requestAnimationFrame(() => el.scrollTo({ top: 0 }));
+        }
+      }
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [pageCount, currentPage, onPageChange]);
+
+  const handleMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    if ((e.target as HTMLElement).closest("button")) return;
+    const el = containerRef.current;
+    if (!el) return;
+    panStateRef.current = {
+      startX: e.clientX,
+      startY: e.clientY,
+      scrollLeft: el.scrollLeft,
+      scrollTop: el.scrollTop,
+    };
+    setIsPanning(true);
+  };
+
+  const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    const pan = panStateRef.current;
+    const el = containerRef.current;
+    if (!pan || !el) return;
+    el.scrollLeft = pan.scrollLeft - (e.clientX - pan.startX);
+    el.scrollTop = pan.scrollTop - (e.clientY - pan.startY);
+  };
+
+  const stopPanning = () => {
+    if (panStateRef.current) {
+      panStateRef.current = null;
+      setIsPanning(false);
+    }
+  };
   const selectedHasBox =
     selectedCandidate &&
     selectedCandidate.page_number === currentPage &&
@@ -298,7 +361,7 @@ export const PdfAnnotationViewer: React.FC<PdfAnnotationViewerProps> = ({
     selectedCandidate.bbox[3] > selectedCandidate.bbox[1];
 
   return (
-    <div className="flex flex-col h-full bg-slate-900 rounded-xl border border-slate-700 overflow-hidden">
+    <div className="flex flex-col h-full min-h-0 bg-slate-900 rounded-xl border border-slate-700 overflow-hidden">
       {/* Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-slate-800 border-b border-slate-700 text-slate-200 text-xs">
         <div className="flex items-center gap-1.5">
@@ -413,8 +476,17 @@ export const PdfAnnotationViewer: React.FC<PdfAnnotationViewerProps> = ({
         </div>
       )}
 
-      {/* Scrollable Canvas & Overlays (non-clipping horizontal/vertical scroll) */}
-      <div ref={containerRef} className="flex-1 overflow-auto p-4 bg-slate-950/80 relative">
+      {/* Scrollable Canvas & Overlays (non-clipping horizontal/vertical scroll + drag-to-pan) */}
+      <div
+        ref={containerRef}
+        onMouseDown={handleMouseDown}
+        onMouseMove={handleMouseMove}
+        onMouseUp={stopPanning}
+        onMouseLeave={stopPanning}
+        className={`flex-1 min-h-0 min-w-0 overflow-auto p-4 bg-slate-950/80 relative select-none ${
+          isPanning ? "cursor-grabbing" : "cursor-grab"
+        }`}
+      >
         {error ? (
           <div className="p-4 bg-rose-950/80 border border-rose-700 text-rose-200 rounded-lg text-sm">{error}</div>
         ) : (

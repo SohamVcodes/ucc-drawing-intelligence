@@ -18,6 +18,15 @@ from fastapi.responses import FileResponse, Response
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
+from backend.app.core.auth import (
+    assert_department_access,
+    effective_candidate_department,
+    effective_doc_department,
+    get_current_user,
+    is_admin,
+    require_admin,
+    resolve_scoped_department,
+)
 from backend.app.core.config import (
     DATA_DIR,
     RENDER_CACHE_DIR,
@@ -51,6 +60,7 @@ from backend.app.models.db_models import (
     ReviewEvent,
     SimilarityGroup,
     SymbolReference,
+    User,
 )
 from backend.app.schemas.schemas import (
     BulkApproveRequest,
@@ -168,6 +178,8 @@ def _register_document_file(
     original_path: str = "",
     folder_hint: str = "",
     cloud_consent: bool = False,
+    forced_department: Optional[str] = None,
+    uploaded_by_user_id: Optional[int] = None,
 ) -> Document:
     ext = stored_path.suffix.lower().lstrip(".")
     if ext not in ALLOWED_EXTS:
@@ -177,7 +189,8 @@ def _register_document_file(
     first_text = pages_meta[0].raw_text_snippet if pages_meta else ""
     folder_meta = parse_folder_metadata_and_profile(original_path or folder_hint or file_name, file_name, "Unknown")
     detected_disc = (
-        project.default_discipline
+        forced_department
+        or project.default_discipline
         or guess_discipline_from_context(file_name, folder_hint=f"{folder_hint} {original_path}", text_snippet=first_text)
     )
     if detected_disc == "Unknown" and folder_meta["suggested_profile"] == "PIPE_SUPPORT":
@@ -187,7 +200,12 @@ def _register_document_file(
 
     folder_meta = parse_folder_metadata_and_profile(original_path or folder_hint or file_name, file_name, detected_disc)
     suggested_profile = folder_meta["suggested_profile"]
-    chosen_profile = suggested_profile if suggested_profile != "GENERAL" else (project.tracker_profile or "GENERAL")
+    if forced_department:
+        chosen_profile = department_to_profile(forced_department)
+        confirmed_disc = forced_department
+    else:
+        chosen_profile = suggested_profile if suggested_profile != "GENERAL" else (project.tracker_profile or "GENERAL")
+        confirmed_disc = detected_disc if detected_disc != "Unknown" else None
 
     doc = Document(
         project_id=project.id,
@@ -198,10 +216,10 @@ def _register_document_file(
         file_size_bytes=stored_path.stat().st_size,
         page_count=len(pages_meta),
         detected_discipline=detected_disc,
-        confirmed_discipline=detected_disc if detected_disc != "Unknown" else None,
+        confirmed_discipline=confirmed_disc,
         tracker_profile=chosen_profile,
         suggested_profile=suggested_profile,
-        profile_confirmed=(suggested_profile == project.tracker_profile and project.profile_confirmed),
+        profile_confirmed=bool(forced_department) or (suggested_profile == project.tracker_profile and project.profile_confirmed),
         source_folder_path=folder_meta["source_folder_path"],
         folder_contract_hint=folder_meta["folder_contract_hint"],
         folder_wo_hint=folder_meta["folder_wo_hint"],
@@ -209,6 +227,7 @@ def _register_document_file(
         folder_date_hint=folder_meta["folder_date_hint"],
         processing_status="Ready",
         cloud_consent_confirmed=cloud_consent,
+        uploaded_by_user_id=uploaded_by_user_id,
     )
     db.add(doc)
     db.flush()
@@ -270,12 +289,44 @@ def _build_api_limit_alert(jobs: list[ProcessingJob], doc_names: dict[int, str])
 
 
 @router.get("/dashboard")
-def get_dashboard(db: Session = Depends(get_db)):
-    total_projects = db.query(Project).count()
-    total_drawings = db.query(Document).count()
-    total_pages_processed = db.query(DrawingPage).filter(DrawingPage.page_status == "Processed").count()
+def get_dashboard(
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    admin = is_admin(user)
+    all_docs = db.query(Document).all()
+    if admin:
+        scoped_docs = all_docs
+        total_projects = db.query(Project).count()
+        cands = db.query(ExtractedCandidate).all()
+    else:
+        scoped_docs = [d for d in all_docs if effective_doc_department(d).lower() == (user.department or "").lower()]
+        scoped_doc_ids_set = {d.id for d in scoped_docs}
+        scoped_proj_ids = {d.project_id for d in scoped_docs}
+        all_projs = db.query(Project).all()
+        total_projects = sum(
+            1
+            for p in all_projs
+            if p.id in scoped_proj_ids or (p.default_discipline or "").lower() == (user.department or "").lower()
+        )
+        cands = [
+            c for c in db.query(ExtractedCandidate).all()
+            if c.document_id in scoped_doc_ids_set or effective_candidate_department(c).lower() == (user.department or "").lower()
+        ]
 
-    cands = db.query(ExtractedCandidate).all()
+    scoped_doc_ids = {d.id for d in scoped_docs}
+    total_drawings = len(scoped_docs)
+    if admin:
+        total_pages_processed = db.query(DrawingPage).filter(DrawingPage.page_status == "Processed").count()
+    elif scoped_doc_ids:
+        total_pages_processed = (
+            db.query(DrawingPage)
+            .filter(DrawingPage.page_status == "Processed", DrawingPage.document_id.in_(scoped_doc_ids))
+            .count()
+        )
+    else:
+        total_pages_processed = 0
+
     total_extracted = len(cands)
     ai_approved = sum(1 for c in cands if c.approval_status == "AI Approved")
     pending_review = sum(
@@ -291,6 +342,14 @@ def get_dashboard(db: Session = Depends(get_db)):
         cat_freq[c.error_category_name] = cat_freq.get(c.error_category_name, 0) + 1
     top_categories = [{"category": k, "count": v} for k, v in sorted(cat_freq.items(), key=lambda x: -x[1])[:8]]
 
+    proj_rows = db.query(Project).order_by(Project.id.desc()).all()
+    if not admin:
+        dept_low = (user.department or "").lower()
+        proj_rows = [
+            p for p in proj_rows
+            if (p.default_discipline or "").lower() == dept_low
+            or any(effective_doc_department(d).lower() == dept_low for d in p.documents)
+        ]
     recent_projects = [
         {
             "id": p.id,
@@ -299,13 +358,24 @@ def get_dashboard(db: Session = Depends(get_db)):
             "plant_name": p.plant_name,
             "epod_wo_number": p.epod_wo_number,
             "scope_of_work": p.scope_of_work,
-            "documents_count": len(p.documents),
+            "documents_count": len(p.documents) if admin else sum(1 for d in p.documents if d.id in scoped_doc_ids),
         }
-        for p in db.query(Project).order_by(Project.id.desc()).limit(6).all()
+        for p in proj_rows[:6]
     ]
 
-    recent_job_rows = db.query(ProcessingJob).order_by(ProcessingJob.id.desc()).limit(12).all()
-    doc_names = {d.id: d.file_name for d in db.query(Document.id, Document.file_name).all()}
+    if admin:
+        recent_job_rows = db.query(ProcessingJob).order_by(ProcessingJob.id.desc()).limit(12).all()
+    elif scoped_doc_ids:
+        recent_job_rows = (
+            db.query(ProcessingJob)
+            .filter(ProcessingJob.document_id.in_(scoped_doc_ids))
+            .order_by(ProcessingJob.id.desc())
+            .limit(12)
+            .all()
+        )
+    else:
+        recent_job_rows = []
+    doc_names = {d.id: d.file_name for d in scoped_docs}
     recent_jobs = [
         {
             "job_uid": j.job_uid,
@@ -322,7 +392,7 @@ def get_dashboard(db: Session = Depends(get_db)):
         for j in recent_job_rows[:8]
     ]
 
-    api_usage = _compute_usage_summary(db)
+    api_usage = _compute_usage_summary(db, allowed_doc_ids=None if admin else scoped_doc_ids)
     api_limit_alert = _build_api_limit_alert(recent_job_rows, doc_names)
 
     return {
@@ -346,8 +416,16 @@ def get_dashboard(db: Session = Depends(get_db)):
 
 
 @router.get("/projects")
-def list_projects(db: Session = Depends(get_db)):
+def list_projects(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    admin = is_admin(user)
+    dept_low = (user.department or "").lower()
     projects = db.query(Project).order_by(Project.id.desc()).all()
+    if not admin:
+        projects = [
+            p for p in projects
+            if (p.default_discipline or "").lower() == dept_low
+            or any(effective_doc_department(d).lower() == dept_low for d in p.documents)
+        ]
     return [
         {
             "id": p.id,
@@ -390,6 +468,7 @@ def list_projects(db: Session = Depends(get_db)):
                     "cloud_consent_confirmed": d.cloud_consent_confirmed,
                 }
                 for d in p.documents
+                if admin or effective_doc_department(d).lower() == dept_low
             ],
         }
         for p in projects
@@ -397,8 +476,13 @@ def list_projects(db: Session = Depends(get_db)):
 
 
 @router.post("/projects")
-def create_project(payload: ProjectCreate, db: Session = Depends(get_db)):
-    proj = Project(**payload.model_dump())
+def create_project(payload: ProjectCreate, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    data = payload.model_dump()
+    if not is_admin(user):
+        data["default_discipline"] = user.department
+        data["tracker_profile"] = department_to_profile(user.department)
+        data["profile_confirmed"] = True
+    proj = Project(**data)
     db.add(proj)
     db.commit()
     db.refresh(proj)
@@ -406,10 +490,17 @@ def create_project(payload: ProjectCreate, db: Session = Depends(get_db)):
 
 
 @router.patch("/projects/{project_id}")
-def update_project_header(project_id: int, payload: TrackerOverrides, db: Session = Depends(get_db)):
+def update_project_header(
+    project_id: int,
+    payload: TrackerOverrides,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     proj = db.query(Project).filter(Project.id == project_id).first()
     if not proj:
         raise HTTPException(status_code=404, detail="Project not found.")
+    if not is_admin(user):
+        assert_department_access(user, proj.default_discipline)
     for field, val in payload.model_dump(exclude_none=True).items():
         setattr(proj, field, val)
     db.commit()
@@ -427,10 +518,14 @@ def update_project_header(project_id: int, payload: TrackerOverrides, db: Sessio
 
 
 @router.delete("/projects/{project_id}")
-def delete_project(project_id: int, db: Session = Depends(get_db)):
+def delete_project(project_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     proj = db.query(Project).filter(Project.id == project_id).first()
     if not proj:
         raise HTTPException(status_code=404, detail="Project not found.")
+    if not is_admin(user):
+        assert_department_access(user, proj.default_discipline)
+        if any(effective_doc_department(d).lower() != (user.department or "").lower() for d in proj.documents):
+            raise HTTPException(status_code=403, detail="Project contains drawings from other departments.")
     proj_dir = UPLOAD_DIR / f"project_{project_id}"
     if proj_dir.exists():
         shutil.rmtree(proj_dir, ignore_errors=True)
@@ -439,7 +534,34 @@ def delete_project(project_id: int, db: Session = Depends(get_db)):
     return {"deleted": project_id}
 
 
-def _get_or_create_default_project(db: Session) -> Project:
+def _get_or_create_default_project(db: Session, department: Optional[str] = None) -> Project:
+    if department:
+        proj = (
+            db.query(Project)
+            .filter(Project.default_discipline == department)
+            .order_by(Project.id.asc())
+            .first()
+        )
+        if proj:
+            return proj
+        proj = Project(
+            project_date=datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+            contract_number="GENERAL",
+            plant_name=f"{department} Workspace",
+            epod_wo_number="DEFAULT",
+            scope_of_work="2D Drawing",
+            ucc_i_designer="",
+            ucc_i_checker="",
+            default_discipline=department,
+            tracker_profile=department_to_profile(department),
+            profile_confirmed=True,
+            notes=f"Auto-created upload workspace for {department}",
+        )
+        db.add(proj)
+        db.commit()
+        db.refresh(proj)
+        return proj
+
     proj = db.query(Project).order_by(Project.id.asc()).first()
     if proj:
         return proj
@@ -465,6 +587,8 @@ def _ingest_uploaded_bytes(
     file_name: str,
     content: bytes,
     cloud_consent: bool = False,
+    forced_department: Optional[str] = None,
+    uploaded_by_user_id: Optional[int] = None,
 ) -> list[dict]:
     proj_dir = UPLOAD_DIR / f"project_{proj.id}"
     proj_dir.mkdir(parents=True, exist_ok=True)
@@ -510,6 +634,8 @@ def _ingest_uploaded_bytes(
                         original_path=f"{safe_name}/{m.filename}",
                         folder_hint=folder_hint,
                         cloud_consent=cloud_consent,
+                        forced_department=forced_department,
+                        uploaded_by_user_id=uploaded_by_user_id,
                     )
                     created.append(
                         {
@@ -528,7 +654,15 @@ def _ingest_uploaded_bytes(
 
     dest = proj_dir / f"{uuid.uuid4().hex[:8]}_{safe_name}"
     dest.write_bytes(content)
-    doc = _register_document_file(db, proj, safe_name, dest, cloud_consent=cloud_consent)
+    doc = _register_document_file(
+        db,
+        proj,
+        safe_name,
+        dest,
+        cloud_consent=cloud_consent,
+        forced_department=forced_department,
+        uploaded_by_user_id=uploaded_by_user_id,
+    )
     created.append(
         {
             "id": doc.id,
@@ -567,8 +701,11 @@ def _serialize_doc_summary(d: Document) -> dict:
 
 
 @router.get("/documents")
-def list_all_documents(db: Session = Depends(get_db)):
+def list_all_documents(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     docs = db.query(Document).order_by(Document.id.desc()).all()
+    if not is_admin(user):
+        dept_low = (user.department or "").lower()
+        docs = [d for d in docs if effective_doc_department(d).lower() == dept_low]
     return [_serialize_doc_summary(d) for d in docs]
 
 
@@ -597,9 +734,11 @@ def _resolve_local_dataset_file(relative_path: str) -> tuple[Path, str]:
 async def upload_drawings_direct(
     files: list[UploadFile] = File(...),
     cloud_consent: bool = Form(False),
+    user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    proj = _get_or_create_default_project(db)
+    forced_dept = None if is_admin(user) else user.department
+    proj = _get_or_create_default_project(db, department=forced_dept)
     created_docs: list[dict] = []
     for f in files:
         if not f.filename:
@@ -607,7 +746,17 @@ async def upload_drawings_direct(
         content = await f.read()
         if not content:
             raise HTTPException(status_code=400, detail=f"Uploaded file '{Path(f.filename).name}' is empty.")
-        created_docs.extend(_ingest_uploaded_bytes(db, proj, f.filename, content, cloud_consent=cloud_consent))
+        created_docs.extend(
+            _ingest_uploaded_bytes(
+                db,
+                proj,
+                f.filename,
+                content,
+                cloud_consent=cloud_consent,
+                forced_department=forced_dept,
+                uploaded_by_user_id=user.id,
+            )
+        )
     return {"uploaded": created_docs, "project_id": proj.id}
 
 
@@ -615,6 +764,7 @@ async def upload_drawings_direct(
 def import_local_dataset_file_direct(
     relative_path: str = Form(...),
     cloud_consent: bool = Form(False),
+    user: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
     proj = _get_or_create_default_project(db)
@@ -628,7 +778,14 @@ def import_local_dataset_file_direct(
     clean_rel = relative_path.split("::", 1)[-1]
     folder_hint = clean_rel if source_label == "new" else (Path(clean_rel).parts[0] if len(Path(clean_rel).parts) > 1 else "")
     doc = _register_document_file(
-        db, proj, src.name, dest, original_path=str(src), folder_hint=folder_hint, cloud_consent=cloud_consent
+        db,
+        proj,
+        src.name,
+        dest,
+        original_path=str(src),
+        folder_hint=folder_hint,
+        cloud_consent=cloud_consent,
+        uploaded_by_user_id=user.id,
     )
     return _serialize_doc_summary(doc)
 
@@ -638,11 +795,15 @@ async def upload_project_files(
     project_id: int,
     files: list[UploadFile] = File(...),
     cloud_consent: bool = Form(False),
+    user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     proj = db.query(Project).filter(Project.id == project_id).first()
     if not proj:
         raise HTTPException(status_code=404, detail="Project not found.")
+    forced_dept = None if is_admin(user) else user.department
+    if not is_admin(user):
+        assert_department_access(user, proj.default_discipline)
 
     created_docs: list[dict] = []
     for f in files:
@@ -651,13 +812,26 @@ async def upload_project_files(
         content = await f.read()
         if not content:
             raise HTTPException(status_code=400, detail=f"Uploaded file '{Path(f.filename).name}' is empty.")
-        created_docs.extend(_ingest_uploaded_bytes(db, proj, f.filename, content, cloud_consent=cloud_consent))
+        created_docs.extend(
+            _ingest_uploaded_bytes(
+                db,
+                proj,
+                f.filename,
+                content,
+                cloud_consent=cloud_consent,
+                forced_department=forced_dept,
+                uploaded_by_user_id=user.id,
+            )
+        )
 
     return {"uploaded": created_docs}
 
 
 @router.get("/dataset/local-files")
-def list_local_ucc_dataset(source: str = Query("all")):
+def list_local_ucc_dataset(
+    source: str = Query("all"),
+    _admin: User = Depends(require_admin),
+):
     roots: list[tuple[str, Path]] = []
     if source in ("all", "original") and UCC_DATASET_DIR.exists():
         roots.append(("original", UCC_DATASET_DIR))
@@ -707,6 +881,7 @@ def import_local_dataset_file(
     project_id: int,
     relative_path: str = Form(...),
     cloud_consent: bool = Form(False),
+    user: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
     proj = db.query(Project).filter(Project.id == project_id).first()
@@ -723,17 +898,32 @@ def import_local_dataset_file(
     clean_rel = relative_path.split("::", 1)[-1]
     folder_hint = clean_rel if source_label == "new" else (Path(clean_rel).parts[0] if len(Path(clean_rel).parts) > 1 else "")
     doc = _register_document_file(
-        db, proj, src.name, dest, original_path=str(src), folder_hint=folder_hint, cloud_consent=cloud_consent
+        db,
+        proj,
+        src.name,
+        dest,
+        original_path=str(src),
+        folder_hint=folder_hint,
+        cloud_consent=cloud_consent,
+        uploaded_by_user_id=user.id,
     )
     return _serialize_doc_summary(doc)
 
 
 @router.patch("/documents/{doc_id}")
-def update_document_metadata(doc_id: int, payload: DocumentMetadataUpdate, db: Session = Depends(get_db)):
+def update_document_metadata(
+    doc_id: int,
+    payload: DocumentMetadataUpdate,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     doc = db.query(Document).filter(Document.id == doc_id).first()
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found.")
+    assert_department_access(user, effective_doc_department(doc))
     if payload.confirmed_discipline is not None:
+        if not is_admin(user):
+            assert_department_access(user, payload.confirmed_discipline)
         old_disc = doc.confirmed_discipline or doc.detected_discipline
         doc.confirmed_discipline = payload.confirmed_discipline
         if payload.tracker_profile is None:
@@ -763,10 +953,11 @@ def update_document_metadata(doc_id: int, payload: DocumentMetadataUpdate, db: S
 
 
 @router.delete("/documents/{doc_id}")
-def delete_document(doc_id: int, db: Session = Depends(get_db)):
+def delete_document(doc_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     doc = db.query(Document).filter(Document.id == doc_id).first()
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found.")
+    assert_department_access(user, effective_doc_department(doc))
     try:
         p = Path(doc.stored_path)
         if p.exists():
@@ -784,8 +975,13 @@ def update_page_metadata(
     doc_id: int,
     page_number: int,
     payload: PageMetadataUpdate,
+    user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    doc = db.query(Document).filter(Document.id == doc_id).first()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    assert_department_access(user, effective_doc_department(doc))
     page = (
         db.query(DrawingPage)
         .filter(DrawingPage.document_id == doc_id, DrawingPage.page_number == page_number)
@@ -847,10 +1043,15 @@ def update_page_metadata(
 
 
 @router.post("/jobs/start")
-def start_extraction_job(payload: StartExtractionRequest, db: Session = Depends(get_db)):
+def start_extraction_job(
+    payload: StartExtractionRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     doc = db.query(Document).filter(Document.id == payload.document_id).first()
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found.")
+    assert_department_access(user, effective_doc_department(doc))
 
     consent_setting = db.query(AppSetting).filter(AppSetting.key == "cloud_consent_required").first()
     consent_required = json.loads(consent_setting.value_json) if consent_setting else True
@@ -920,14 +1121,20 @@ def _compute_usage_summary(
     db: Session,
     project_id: Optional[int] = None,
     document_id: Optional[int] = None,
+    allowed_doc_ids: Optional[set[int]] = None,
 ) -> dict:
     q = db.query(ApiUsageLog)
     if document_id is not None:
-        q = q.filter(ApiUsageLog.document_id == document_id)
+        if allowed_doc_ids is not None and document_id not in allowed_doc_ids:
+            logs = []
+        else:
+            logs = q.filter(ApiUsageLog.document_id == document_id).all()
     elif project_id is not None:
         proj_doc_ids = [r[0] for r in db.query(Document.id).filter(Document.project_id == project_id).all()]
+        if allowed_doc_ids is not None:
+            proj_doc_ids = [did for did in proj_doc_ids if did in allowed_doc_ids]
         proj_job_ids = [r[0] for r in db.query(ProcessingJob.id).filter(ProcessingJob.project_id == project_id).all()]
-        if not proj_doc_ids and not proj_job_ids:
+        if not proj_doc_ids and (allowed_doc_ids is not None or not proj_job_ids):
             logs = []
         else:
             from sqlalchemy import or_
@@ -935,13 +1142,12 @@ def _compute_usage_summary(
             conds = []
             if proj_doc_ids:
                 conds.append(ApiUsageLog.document_id.in_(proj_doc_ids))
-            if proj_job_ids:
+            if allowed_doc_ids is None and proj_job_ids:
                 conds.append(ApiUsageLog.job_id.in_(proj_job_ids))
-            logs = q.filter(or_(*conds)).all()
+            logs = q.filter(or_(*conds)).all() if conds else []
+    elif allowed_doc_ids is not None:
+        logs = q.filter(ApiUsageLog.document_id.in_(allowed_doc_ids)).all() if allowed_doc_ids else []
     else:
-        logs = q.all()
-
-    if document_id is not None:
         logs = q.all()
 
     total_in = sum(int(l.input_tokens or 0) for l in logs)
@@ -1004,23 +1210,43 @@ def _compute_usage_summary(
 def get_token_usage(
     project_id: Optional[int] = Query(None),
     document_id: Optional[int] = Query(None),
+    user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    return _compute_usage_summary(db, project_id=project_id, document_id=document_id)
+    if is_admin(user):
+        return _compute_usage_summary(db, project_id=project_id, document_id=document_id)
+    dept_low = (user.department or "").lower()
+    allowed_doc_ids = {d.id for d in db.query(Document).all() if effective_doc_department(d).lower() == dept_low}
+    if document_id is not None and document_id not in allowed_doc_ids:
+        raise HTTPException(status_code=403, detail=f"Access denied. Your account is scoped to '{user.department}'.")
+    return _compute_usage_summary(db, project_id=project_id, document_id=document_id, allowed_doc_ids=allowed_doc_ids)
 
 
 @router.get("/jobs")
 def list_jobs(
     project_id: Optional[int] = Query(None),
     document_id: Optional[int] = Query(None),
+    user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    admin = is_admin(user)
+    dept_low = (user.department or "").lower()
+    all_docs = db.query(Document).all()
+    scoped_docs = all_docs if admin else [d for d in all_docs if effective_doc_department(d).lower() == dept_low]
+    allowed_doc_ids = None if admin else {d.id for d in scoped_docs}
+
+    if document_id is not None and allowed_doc_ids is not None and document_id not in allowed_doc_ids:
+        raise HTTPException(status_code=403, detail=f"Access denied. Your account is scoped to '{user.department}'.")
+
     q = db.query(ProcessingJob)
     if project_id is not None:
         q = q.filter(ProcessingJob.project_id == project_id)
     if document_id is not None:
         q = q.filter(ProcessingJob.document_id == document_id)
-    jobs = q.order_by(ProcessingJob.id.desc()).limit(30).all()
+    if allowed_doc_ids is not None:
+        jobs = q.filter(ProcessingJob.document_id.in_(allowed_doc_ids)).order_by(ProcessingJob.id.desc()).limit(30).all() if allowed_doc_ids else []
+    else:
+        jobs = q.order_by(ProcessingJob.id.desc()).limit(30).all()
 
     job_ids = [j.id for j in jobs]
     usage_by_job: dict[int, dict] = {}
@@ -1037,7 +1263,7 @@ def list_jobs(
             if log.cached_hit:
                 bucket["cached_hits"] += 1
 
-    doc_names = {d.id: d.file_name for d in db.query(Document.id, Document.file_name).all()}
+    doc_names = {d.id: d.file_name for d in scoped_docs}
 
     return {
         "jobs": [
@@ -1068,14 +1294,18 @@ def list_jobs(
             for j in jobs
         ],
         "api_limit_alert": _build_api_limit_alert(jobs, doc_names),
-        "api_usage": _compute_usage_summary(db, project_id=project_id, document_id=document_id),
+        "api_usage": _compute_usage_summary(db, project_id=project_id, document_id=document_id, allowed_doc_ids=allowed_doc_ids),
     }
 
 
 @router.post("/jobs/{job_uid}/pause")
-def pause_job(job_uid: str, db: Session = Depends(get_db)):
-    set_job_signal(job_uid, "pause")
+def pause_job(job_uid: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     job = db.query(ProcessingJob).filter(ProcessingJob.job_uid == job_uid).first()
+    if job:
+        doc = db.query(Document).filter(Document.id == job.document_id).first()
+        if doc:
+            assert_department_access(user, effective_doc_department(doc))
+    set_job_signal(job_uid, "pause")
     if job and job.status == "queued":
         job.status = "paused"
         doc = db.query(Document).filter(Document.id == job.document_id).first()
@@ -1086,14 +1316,16 @@ def pause_job(job_uid: str, db: Session = Depends(get_db)):
 
 
 @router.post("/jobs/{job_uid}/cancel")
-def cancel_job(job_uid: str, db: Session = Depends(get_db)):
-    set_job_signal(job_uid, "cancel")
+def cancel_job(job_uid: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     job = db.query(ProcessingJob).filter(ProcessingJob.job_uid == job_uid).first()
     if not job:
         raise HTTPException(status_code=404, detail="Job not found.")
+    doc = db.query(Document).filter(Document.id == job.document_id).first()
+    if doc:
+        assert_department_access(user, effective_doc_department(doc))
+    set_job_signal(job_uid, "cancel")
     if job.status in ("queued", "running", "paused"):
         job.status = "cancelled"
-        doc = db.query(Document).filter(Document.id == job.document_id).first()
         if doc:
             doc.processing_status = "Cancelled"
         db.commit()
@@ -1101,7 +1333,11 @@ def cancel_job(job_uid: str, db: Session = Depends(get_db)):
 
 
 @router.post("/documents/{doc_id}/cancel-jobs")
-def cancel_document_jobs(doc_id: int, db: Session = Depends(get_db)):
+def cancel_document_jobs(doc_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    doc = db.query(Document).filter(Document.id == doc_id).first()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    assert_department_access(user, effective_doc_department(doc))
     active = (
         db.query(ProcessingJob)
         .filter(
@@ -1115,7 +1351,6 @@ def cancel_document_jobs(doc_id: int, db: Session = Depends(get_db)):
         set_job_signal(job.job_uid, "cancel")
         job.status = "cancelled"
         cancelled_uids.append(job.job_uid)
-    doc = db.query(Document).filter(Document.id == doc_id).first()
     if doc and cancelled_uids:
         doc.processing_status = "Cancelled"
     db.commit()
@@ -1123,10 +1358,13 @@ def cancel_document_jobs(doc_id: int, db: Session = Depends(get_db)):
 
 
 @router.post("/jobs/{job_uid}/resume")
-def resume_job(job_uid: str, db: Session = Depends(get_db)):
+def resume_job(job_uid: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     job = db.query(ProcessingJob).filter(ProcessingJob.job_uid == job_uid).first()
     if not job:
         raise HTTPException(status_code=404, detail="Job not found.")
+    doc = db.query(Document).filter(Document.id == job.document_id).first()
+    if doc:
+        assert_department_access(user, effective_doc_department(doc))
     done_pages = {
         p.page_number
         for p in db.query(DrawingPage)
@@ -1144,10 +1382,13 @@ def resume_job(job_uid: str, db: Session = Depends(get_db)):
 
 
 @router.post("/jobs/{job_uid}/retry-failed")
-def retry_failed_pages(job_uid: str, db: Session = Depends(get_db)):
+def retry_failed_pages(job_uid: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     job = db.query(ProcessingJob).filter(ProcessingJob.job_uid == job_uid).first()
     if not job:
         raise HTTPException(status_code=404, detail="Job not found.")
+    doc = db.query(Document).filter(Document.id == job.document_id).first()
+    if doc:
+        assert_department_access(user, effective_doc_department(doc))
     failed = [item["page"] for item in json.loads(job.failed_pages_json or "[]") if "page" in item]
     if not failed:
         raise HTTPException(status_code=400, detail="No failed pages to retry.")
@@ -1157,10 +1398,11 @@ def retry_failed_pages(job_uid: str, db: Session = Depends(get_db)):
 
 
 @router.get("/documents/{doc_id}/file")
-def stream_document_file(doc_id: int, db: Session = Depends(get_db)):
+def stream_document_file(doc_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     doc = db.query(Document).filter(Document.id == doc_id).first()
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found.")
+    assert_department_access(user, effective_doc_department(doc))
     p = Path(doc.stored_path)
     if not p.exists():
         raise HTTPException(status_code=404, detail="Stored file missing from disk.")
@@ -1169,10 +1411,17 @@ def stream_document_file(doc_id: int, db: Session = Depends(get_db)):
 
 
 @router.get("/documents/{doc_id}/pages/{page_number}/image")
-def get_rendered_page_image(doc_id: int, page_number: int, dpi: int = 180, db: Session = Depends(get_db)):
+def get_rendered_page_image(
+    doc_id: int,
+    page_number: int,
+    dpi: int = 180,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     doc = db.query(Document).filter(Document.id == doc_id).first()
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found.")
+    assert_department_access(user, effective_doc_department(doc))
     p = Path(doc.stored_path)
     if not p.exists():
         raise HTTPException(status_code=404, detail="Stored file missing from disk.")
@@ -1183,10 +1432,15 @@ def get_rendered_page_image(doc_id: int, page_number: int, dpi: int = 180, db: S
 
 
 @router.get("/documents/{doc_id}/pages")
-def get_document_pages_and_candidates(doc_id: int, db: Session = Depends(get_db)):
+def get_document_pages_and_candidates(
+    doc_id: int,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     doc = db.query(Document).filter(Document.id == doc_id).first()
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found.")
+    assert_department_access(user, effective_doc_department(doc))
     pages = db.query(DrawingPage).filter(DrawingPage.document_id == doc_id).order_by(DrawingPage.page_number.asc()).all()
     cands = db.query(ExtractedCandidate).filter(ExtractedCandidate.document_id == doc_id).order_by(ExtractedCandidate.page_number.asc(), ExtractedCandidate.id.asc()).all()
     latest_job = db.query(ProcessingJob).filter(ProcessingJob.document_id == doc_id).order_by(ProcessingJob.id.desc()).first()
@@ -1240,8 +1494,16 @@ def list_candidates(
     document_id: Optional[int] = Query(None),
     discipline: Optional[str] = Query(None),
     search: Optional[str] = Query(None),
+    user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    scoped_disc = resolve_scoped_department(user, discipline)
+    if document_id is not None:
+        doc = db.query(Document).filter(Document.id == document_id).first()
+        if not doc:
+            raise HTTPException(status_code=404, detail="Document not found.")
+        assert_department_access(user, effective_doc_department(doc))
+
     q = db.query(ExtractedCandidate)
     if status and status != "All":
         if status == "Human Modified":
@@ -1254,8 +1516,8 @@ def list_candidates(
         q = q.filter(ExtractedCandidate.project_id == project_id)
     if document_id is not None:
         q = q.filter(ExtractedCandidate.document_id == document_id)
-    if discipline:
-        q = q.filter(ExtractedCandidate.engineering_discipline == discipline)
+    if scoped_disc:
+        q = q.filter(ExtractedCandidate.engineering_discipline == scoped_disc)
 
     items = q.order_by(ExtractedCandidate.id.desc()).all()
     if search:
@@ -1270,10 +1532,18 @@ def list_candidates(
 
 
 @router.patch("/candidates/{candidate_id}/review")
-def review_candidate(candidate_id: int, payload: CandidateReviewUpdate, db: Session = Depends(get_db)):
+def review_candidate(
+    candidate_id: int,
+    payload: CandidateReviewUpdate,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     c = db.query(ExtractedCandidate).filter(ExtractedCandidate.id == candidate_id).first()
     if not c:
         raise HTTPException(status_code=404, detail="Candidate not found.")
+    assert_department_access(user, effective_candidate_department(c))
+    if payload.engineering_discipline is not None and not is_admin(user):
+        assert_department_access(user, payload.engineering_discipline)
 
     prev_status = c.approval_status
     prev_snapshot = {
@@ -1406,8 +1676,14 @@ def review_candidate(candidate_id: int, payload: CandidateReviewUpdate, db: Sess
 
 
 @router.post("/candidates/bulk-approve")
-def bulk_approve_candidates(payload: BulkApproveRequest, db: Session = Depends(get_db)):
+def bulk_approve_candidates(
+    payload: BulkApproveRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     items = db.query(ExtractedCandidate).filter(ExtractedCandidate.id.in_(payload.candidate_ids)).all()
+    for c in items:
+        assert_department_access(user, effective_candidate_department(c))
     count = 0
     for c in items:
         prev = c.approval_status
@@ -1430,15 +1706,22 @@ def bulk_approve_candidates(payload: BulkApproveRequest, db: Session = Depends(g
 
 
 @router.post("/candidates/merge")
-def merge_duplicate_candidates(payload: MergeCandidatesRequest, db: Session = Depends(get_db)):
+def merge_duplicate_candidates(
+    payload: MergeCandidatesRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     primary = db.query(ExtractedCandidate).filter(ExtractedCandidate.id == payload.primary_id).first()
     if not primary:
         raise HTTPException(status_code=404, detail="Primary candidate not found.")
+    assert_department_access(user, effective_candidate_department(primary))
     dup_ids = [did for did in payload.duplicate_ids if did != payload.primary_id]
     if not dup_ids:
         raise HTTPException(status_code=400, detail="Select at least one duplicate candidate to merge.")
 
     dups = db.query(ExtractedCandidate).filter(ExtractedCandidate.id.in_(dup_ids)).all()
+    for d in dups:
+        assert_department_access(user, effective_candidate_department(d))
     merged_count = 0
     for d in dups:
         prev = d.approval_status
@@ -1473,10 +1756,15 @@ def merge_duplicate_candidates(payload: MergeCandidatesRequest, db: Session = De
 
 
 @router.get("/candidates/{candidate_id}/evidence")
-def get_candidate_evidence_image(candidate_id: int, db: Session = Depends(get_db)):
+def get_candidate_evidence_image(
+    candidate_id: int,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     cand = db.query(ExtractedCandidate).filter(ExtractedCandidate.id == candidate_id).first()
     if not cand:
         raise HTTPException(status_code=404, detail="Candidate not found.")
+    assert_department_access(user, effective_candidate_department(cand))
     doc = cand.document
     if not doc or not Path(doc.stored_path).exists():
         raise HTTPException(status_code=404, detail="Source drawing file not found on disk.")
@@ -1498,14 +1786,23 @@ def get_candidate_evidence_image(candidate_id: int, db: Session = Depends(get_db
 
 
 @router.post("/candidates/manual")
-def create_manual_candidate(payload: ManualCandidateCreate, db: Session = Depends(get_db)):
+def create_manual_candidate(
+    payload: ManualCandidateCreate,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    doc = db.query(Document).filter(Document.id == payload.document_id).first()
+    if doc:
+        assert_department_access(user, effective_doc_department(doc))
+    eff_disc = resolve_scoped_department(user, payload.engineering_discipline) or payload.engineering_discipline
     cat_obj = db.query(ErrorCategory).filter(ErrorCategory.name == payload.error_category_name).first()
     cand = ExtractedCandidate(
         candidate_uid=f"MAN-{uuid.uuid4().hex[:10].upper()}",
         project_id=payload.project_id,
         document_id=payload.document_id,
         page_number=payload.page_number,
-        engineering_discipline=payload.engineering_discipline,
+        engineering_discipline=eff_disc,
+        profile_key=department_to_profile(eff_disc),
         drawing_number=payload.drawing_number,
         drawing_title=payload.drawing_title,
         candidate_type="Genuine reviewer comment",
@@ -1531,7 +1828,15 @@ def create_manual_candidate(payload: ManualCandidateCreate, db: Session = Depend
 
 
 @router.get("/candidates/{candidate_id}/history")
-def get_candidate_audit_history(candidate_id: int, db: Session = Depends(get_db)):
+def get_candidate_audit_history(
+    candidate_id: int,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    cand = db.query(ExtractedCandidate).filter(ExtractedCandidate.id == candidate_id).first()
+    if not cand:
+        raise HTTPException(status_code=404, detail="Candidate not found.")
+    assert_department_access(user, effective_candidate_department(cand))
     events = (
         db.query(ReviewEvent)
         .filter(ReviewEvent.candidate_id == candidate_id)
@@ -1559,6 +1864,7 @@ def list_categories(
     include_inactive: bool = True,
     profile_key: Optional[str] = Query(None),
     tier: Optional[str] = Query(None),
+    _user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     q = db.query(ErrorCategory)
@@ -1599,7 +1905,7 @@ def list_categories(
 
 
 @router.get("/broad-classifications")
-def list_broad_classifications(db: Session = Depends(get_db)):
+def list_broad_classifications(_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     return [
         {"id": b.id, "name": b.name, "description": b.description, "examples": b.examples}
         for b in db.query(BroadClassification).order_by(BroadClassification.id.asc()).all()
@@ -1607,7 +1913,7 @@ def list_broad_classifications(db: Session = Depends(get_db)):
 
 
 @router.post("/categories")
-def create_category(payload: CategoryCreate, db: Session = Depends(get_db)):
+def create_category(payload: CategoryCreate, _admin: User = Depends(require_admin), db: Session = Depends(get_db)):
     uid_prefix = f"{payload.profile_key}_BROAD" if payload.category_tier == "broad" else payload.profile_key
     cat = ErrorCategory(
         profile_key=payload.profile_key,
@@ -1635,7 +1941,7 @@ def create_category(payload: CategoryCreate, db: Session = Depends(get_db)):
 
 
 @router.patch("/categories/{category_id}")
-def update_category(category_id: int, payload: CategoryUpdate, db: Session = Depends(get_db)):
+def update_category(category_id: int, payload: CategoryUpdate, _admin: User = Depends(require_admin), db: Session = Depends(get_db)):
     cat = db.query(ErrorCategory).filter(ErrorCategory.id == category_id).first()
     if not cat:
         raise HTTPException(status_code=404, detail="Category not found.")
@@ -1677,7 +1983,7 @@ def update_category(category_id: int, payload: CategoryUpdate, db: Session = Dep
 
 
 @router.get("/categories/audit-logs")
-def get_category_audit_logs(db: Session = Depends(get_db)):
+def get_category_audit_logs(_admin: User = Depends(require_admin), db: Session = Depends(get_db)):
     logs = db.query(CategoryAuditLog).order_by(CategoryAuditLog.id.desc()).limit(50).all()
     return [
         {
@@ -1694,10 +2000,15 @@ def get_category_audit_logs(db: Session = Depends(get_db)):
 
 
 @router.get("/symbols")
-def list_symbols(discipline: Optional[str] = None, db: Session = Depends(get_db)):
+def list_symbols(
+    discipline: Optional[str] = None,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    scoped_disc = resolve_scoped_department(user, discipline)
     q = db.query(SymbolReference)
-    if discipline:
-        q = q.filter(SymbolReference.discipline == discipline)
+    if scoped_disc:
+        q = q.filter(SymbolReference.discipline == scoped_disc)
     return [
         {
             "id": s.id,
@@ -1714,9 +2025,10 @@ def list_symbols(discipline: Optional[str] = None, db: Session = Depends(get_db)
 
 
 @router.post("/symbols")
-def create_symbol(payload: SymbolCreate, db: Session = Depends(get_db)):
+def create_symbol(payload: SymbolCreate, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    disc = resolve_scoped_department(user, payload.discipline) or payload.discipline
     sym = SymbolReference(
-        discipline=payload.discipline,
+        discipline=disc,
         symbol_name=payload.symbol_name,
         meaning=payload.meaning,
         aliases_json=json.dumps(payload.aliases),
@@ -1730,11 +2042,19 @@ def create_symbol(payload: SymbolCreate, db: Session = Depends(get_db)):
 
 
 @router.patch("/symbols/{symbol_id}")
-def update_symbol(symbol_id: int, payload: SymbolUpdate, db: Session = Depends(get_db)):
+def update_symbol(
+    symbol_id: int,
+    payload: SymbolUpdate,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     sym = db.query(SymbolReference).filter(SymbolReference.id == symbol_id).first()
     if not sym:
         raise HTTPException(status_code=404, detail="Symbol not found.")
+    assert_department_access(user, sym.discipline)
     if payload.discipline is not None:
+        if not is_admin(user):
+            assert_department_access(user, payload.discipline)
         sym.discipline = payload.discipline
     if payload.symbol_name is not None:
         sym.symbol_name = payload.symbol_name
@@ -1754,11 +2074,13 @@ def update_symbol(symbol_id: int, payload: SymbolUpdate, db: Session = Depends(g
 async def upload_symbol_image(
     symbol_id: int,
     file: UploadFile = File(...),
+    user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     sym = db.query(SymbolReference).filter(SymbolReference.id == symbol_id).first()
     if not sym:
         raise HTTPException(status_code=404, detail="Symbol not found.")
+    assert_department_access(user, sym.discipline)
     ext = Path(file.filename or "symbol.png").suffix.lower().lstrip(".")
     if ext not in {"png", "jpg", "jpeg"}:
         raise HTTPException(status_code=400, detail="Symbol image must be PNG or JPG.")
@@ -1772,30 +2094,37 @@ async def upload_symbol_image(
 
 
 @router.get("/symbols/{symbol_id}/image")
-def get_symbol_image(symbol_id: int, db: Session = Depends(get_db)):
+def get_symbol_image(symbol_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     sym = db.query(SymbolReference).filter(SymbolReference.id == symbol_id).first()
     if not sym or not sym.image_path or not Path(sym.image_path).exists():
         raise HTTPException(status_code=404, detail="Symbol image not found.")
+    assert_department_access(user, sym.discipline)
     p = Path(sym.image_path)
     media = "image/jpeg" if p.suffix.lower() in {".jpg", ".jpeg"} else "image/png"
     return FileResponse(p, media_type=media)
 
 
 @router.patch("/symbols/{symbol_id}/toggle")
-def toggle_symbol(symbol_id: int, db: Session = Depends(get_db)):
+def toggle_symbol(symbol_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     sym = db.query(SymbolReference).filter(SymbolReference.id == symbol_id).first()
     if not sym:
         raise HTTPException(status_code=404, detail="Symbol not found.")
+    assert_department_access(user, sym.discipline)
     sym.is_active = not sym.is_active
     db.commit()
     return {"id": sym.id, "is_active": sym.is_active}
 
 
 @router.get("/reference-docs")
-def list_reference_docs(discipline: Optional[str] = None, db: Session = Depends(get_db)):
+def list_reference_docs(
+    discipline: Optional[str] = None,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    scoped_disc = resolve_scoped_department(user, discipline)
     q = db.query(ReferenceDocument)
-    if discipline:
-        q = q.filter(ReferenceDocument.discipline == discipline)
+    if scoped_disc:
+        q = q.filter(ReferenceDocument.discipline == scoped_disc)
     return [
         {
             "id": r.id,
@@ -1819,8 +2148,10 @@ async def upload_reference_doc(
     doc_type: str = Form("Symbol Legend"),
     notes: str = Form(""),
     file: UploadFile = File(...),
+    user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    eff_disc = resolve_scoped_department(user, discipline) or discipline
     safe_name = Path(file.filename or "reference.pdf").name
     ext = Path(safe_name).suffix.lower().lstrip(".")
     if ext not in {"pdf", "png", "jpg", "jpeg", "txt", "md"}:
@@ -1830,7 +2161,7 @@ async def upload_reference_doc(
     dest = ref_dir / f"{uuid.uuid4().hex[:8]}_{safe_name}"
     dest.write_bytes(await file.read())
     rec = ReferenceDocument(
-        discipline=discipline,
+        discipline=eff_disc,
         title=title,
         doc_type=doc_type,
         file_name=safe_name,
@@ -1845,25 +2176,27 @@ async def upload_reference_doc(
 
 
 @router.patch("/reference-docs/{doc_id}/toggle")
-def toggle_reference_doc(doc_id: int, db: Session = Depends(get_db)):
+def toggle_reference_doc(doc_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     rec = db.query(ReferenceDocument).filter(ReferenceDocument.id == doc_id).first()
     if not rec:
         raise HTTPException(status_code=404, detail="Reference document not found.")
+    assert_department_access(user, rec.discipline)
     rec.is_active = not rec.is_active
     db.commit()
     return {"id": rec.id, "is_active": rec.is_active}
 
 
 @router.get("/reference-docs/{doc_id}/file")
-def download_reference_doc(doc_id: int, db: Session = Depends(get_db)):
+def download_reference_doc(doc_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     rec = db.query(ReferenceDocument).filter(ReferenceDocument.id == doc_id).first()
     if not rec or not Path(rec.stored_path).exists():
         raise HTTPException(status_code=404, detail="Reference document file not found.")
+    assert_department_access(user, rec.discipline)
     return FileResponse(Path(rec.stored_path), filename=rec.file_name)
 
 
 @router.get("/disciplines")
-def list_disciplines(db: Session = Depends(get_db)):
+def list_disciplines(_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     return [
         {
             "id": d.id,
@@ -1877,7 +2210,7 @@ def list_disciplines(db: Session = Depends(get_db)):
 
 
 @router.get("/colour-profiles")
-def list_colour_profiles(db: Session = Depends(get_db)):
+def list_colour_profiles(_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     profiles = db.query(MarkupColourProfile).order_by(MarkupColourProfile.id.asc()).all()
     return [
         {
@@ -1909,7 +2242,7 @@ def list_colour_profiles(db: Session = Depends(get_db)):
 
 
 @router.post("/colour-profiles")
-def create_colour_profile(payload: ColourProfileCreate, db: Session = Depends(get_db)):
+def create_colour_profile(payload: ColourProfileCreate, _admin: User = Depends(require_admin), db: Session = Depends(get_db)):
     if db.query(MarkupColourProfile).filter(MarkupColourProfile.name == payload.name).first():
         raise HTTPException(status_code=400, detail=f"Colour profile '{payload.name}' already exists.")
     prof = MarkupColourProfile(
@@ -1932,7 +2265,7 @@ def create_colour_profile(payload: ColourProfileCreate, db: Session = Depends(ge
 
 
 @router.patch("/colour-profiles/{profile_id}/toggle")
-def toggle_colour_profile(profile_id: int, db: Session = Depends(get_db)):
+def toggle_colour_profile(profile_id: int, _admin: User = Depends(require_admin), db: Session = Depends(get_db)):
     prof = db.query(MarkupColourProfile).filter(MarkupColourProfile.id == profile_id).first()
     if not prof:
         raise HTTPException(status_code=404, detail="Colour profile not found.")
@@ -1942,7 +2275,7 @@ def toggle_colour_profile(profile_id: int, db: Session = Depends(get_db)):
 
 
 @router.post("/colour-profiles/{profile_id}/rules")
-def create_colour_rule(profile_id: int, payload: ColourRuleCreate, db: Session = Depends(get_db)):
+def create_colour_rule(profile_id: int, payload: ColourRuleCreate, _admin: User = Depends(require_admin), db: Session = Depends(get_db)):
     prof = db.query(MarkupColourProfile).filter(MarkupColourProfile.id == profile_id).first()
     if not prof:
         raise HTTPException(status_code=404, detail="Colour profile not found.")
@@ -1954,7 +2287,7 @@ def create_colour_rule(profile_id: int, payload: ColourRuleCreate, db: Session =
 
 
 @router.patch("/colour-rules/{rule_id}")
-def update_colour_rule(rule_id: int, payload: ColourRuleUpdate, db: Session = Depends(get_db)):
+def update_colour_rule(rule_id: int, payload: ColourRuleUpdate, _admin: User = Depends(require_admin), db: Session = Depends(get_db)):
     rule = db.query(MarkupColourRule).filter(MarkupColourRule.id == rule_id).first()
     if not rule:
         raise HTTPException(status_code=404, detail="Colour rule not found.")
@@ -1965,7 +2298,7 @@ def update_colour_rule(rule_id: int, payload: ColourRuleUpdate, db: Session = De
 
 
 @router.delete("/colour-rules/{rule_id}")
-def delete_colour_rule(rule_id: int, db: Session = Depends(get_db)):
+def delete_colour_rule(rule_id: int, _admin: User = Depends(require_admin), db: Session = Depends(get_db)):
     rule = db.query(MarkupColourRule).filter(MarkupColourRule.id == rule_id).first()
     if not rule:
         raise HTTPException(status_code=404, detail="Colour rule not found.")
@@ -1975,10 +2308,15 @@ def delete_colour_rule(rule_id: int, db: Session = Depends(get_db)):
 
 
 @router.get("/corrective-actions")
-def list_corrective_actions(profile_key: Optional[str] = Query(None), db: Session = Depends(get_db)):
+def list_corrective_actions(
+    profile_key: Optional[str] = Query(None),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     q = db.query(CorrectiveActionItem)
-    if profile_key:
-        q = q.filter(CorrectiveActionItem.profile_key == profile_key)
+    eff_profile = profile_key if is_admin(user) else department_to_profile(user.department)
+    if eff_profile:
+        q = q.filter(CorrectiveActionItem.profile_key == eff_profile)
     rows = q.order_by(
         CorrectiveActionItem.is_historical_reference.asc(),
         CorrectiveActionItem.error_code.asc().nullslast(),
@@ -2009,11 +2347,18 @@ def list_corrective_actions(profile_key: Optional[str] = Query(None), db: Sessio
 
 
 @router.post("/corrective-actions")
-def create_corrective_action(payload: CorrectiveActionCreate, db: Session = Depends(get_db)):
+def create_corrective_action(
+    payload: CorrectiveActionCreate,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    data = payload.model_dump()
+    if not is_admin(user):
+        data["profile_key"] = department_to_profile(user.department)
     nums = [n for n in (payload.urgency, payload.impact, payload.implementation_ease) if n is not None]
     totals = sum(nums) if nums else None
     item = CorrectiveActionItem(
-        **payload.model_dump(),
+        **data,
         totals=totals,
         source_sheet="Application Action Tracker",
         is_historical_reference=False,
@@ -2025,10 +2370,17 @@ def create_corrective_action(payload: CorrectiveActionCreate, db: Session = Depe
 
 
 @router.patch("/corrective-actions/{item_id}")
-def update_corrective_action(item_id: int, payload: CorrectiveActionUpdate, db: Session = Depends(get_db)):
+def update_corrective_action(
+    item_id: int,
+    payload: CorrectiveActionUpdate,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     item = db.query(CorrectiveActionItem).filter(CorrectiveActionItem.id == item_id).first()
     if not item:
         raise HTTPException(status_code=404, detail="Corrective action item not found.")
+    if not is_admin(user) and item.profile_key != department_to_profile(user.department):
+        raise HTTPException(status_code=403, detail="Access denied for this department profile.")
     for field, val in payload.model_dump(exclude_none=True).items():
         setattr(item, field, val)
     nums = [n for n in (item.urgency, item.impact, item.implementation_ease) if n is not None]
@@ -2038,7 +2390,7 @@ def update_corrective_action(item_id: int, payload: CorrectiveActionUpdate, db: 
 
 
 @router.get("/history/workbook-preview")
-def preview_historical_import(profile_key: Optional[str] = Query(None), db: Session = Depends(get_db)):
+def preview_historical_import(profile_key: Optional[str] = Query(None), _admin: User = Depends(require_admin), db: Session = Depends(get_db)):
     try:
         if profile_key and profile_key != "GENERAL":
             return parse_profile_workbook_preview(db, profile_key=profile_key)
@@ -2052,6 +2404,7 @@ def confirm_historical_import(
     profile_key: Optional[str] = Query(None),
     confirmed_mappings: Optional[dict[str, int]] = Body(default=None),
     include_raw_pipesupport: bool = True,
+    _admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
     if profile_key and profile_key != "GENERAL":
@@ -2060,7 +2413,7 @@ def confirm_historical_import(
 
 
 @router.get("/history/profile-preview")
-def preview_profile_workbook(profile_key: str = Query("PIPE_SUPPORT"), db: Session = Depends(get_db)):
+def preview_profile_workbook(profile_key: str = Query("PIPE_SUPPORT"), _admin: User = Depends(require_admin), db: Session = Depends(get_db)):
     try:
         return parse_profile_workbook_preview(db, profile_key=profile_key)
     except FileNotFoundError as exc:
@@ -2071,27 +2424,40 @@ def preview_profile_workbook(profile_key: str = Query("PIPE_SUPPORT"), db: Sessi
 def confirm_profile_workbook_import(
     profile_key: str = Query("PIPE_SUPPORT"),
     confirmed_mappings: Optional[dict[str, int]] = Body(default=None),
+    _admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
     return import_profile_workbook_data(db, profile_key=profile_key, confirmed_mappings=confirmed_mappings)
 
 
 @router.get("/history/gpd-repetitive")
-def list_gpd_repetitive_summary(db: Session = Depends(get_db)):
+def list_gpd_repetitive_summary(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    if not is_admin(user):
+        assert_department_access(user, "GPD")
     return get_gpd_ecr_repetitive_summary(db)
 
 
 @router.post("/history/sync-pdfs")
-def sync_learning_from_earlier_pdfs(db: Session = Depends(get_db)):
+def sync_learning_from_earlier_pdfs(_admin: User = Depends(require_admin), db: Session = Depends(get_db)):
     return sync_learned_examples_from_earlier_pdfs(db)
 
 
 @router.get("/history/learning-stats")
-def get_learning_stats(discipline: Optional[str] = None, db: Session = Depends(get_db)):
-    ctx = retrieve_historical_learning_context(db, query_text="", discipline=discipline, top_k=10)
+def get_learning_stats(
+    discipline: Optional[str] = None,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    scoped_disc = resolve_scoped_department(user, discipline)
+    ctx = retrieve_historical_learning_context(db, query_text="", discipline=scoped_disc, top_k=10)
+    q_live = db.query(HistoricalExample).filter(HistoricalExample.source_sheet == "Live Feedback")
+    q_wb = db.query(HistoricalExample).filter(HistoricalExample.source_sheet != "Live Feedback")
+    if scoped_disc:
+        q_live = q_live.filter(HistoricalExample.discipline == scoped_disc)
+        q_wb = q_wb.filter(HistoricalExample.discipline == scoped_disc)
     return {
-        "live_pdf_examples": db.query(HistoricalExample).filter(HistoricalExample.source_sheet == "Live Feedback").count(),
-        "workbook_examples": db.query(HistoricalExample).filter(HistoricalExample.source_sheet != "Live Feedback").count(),
+        "live_pdf_examples": q_live.count(),
+        "workbook_examples": q_wb.count(),
         "correction_lessons_count": len(ctx["correction_lessons"]),
         "correction_lessons": ctx["correction_lessons"],
     }
@@ -2104,32 +2470,38 @@ def list_historical_examples(
     profile_key: Optional[str] = None,
     source_sheet: Optional[str] = None,
     limit: int = 80,
+    user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    scoped_disc = resolve_scoped_department(user, discipline)
+    eff_profile = profile_key if is_admin(user) else department_to_profile(user.department)
     if query and query.strip():
         return {
             "mode": "similarity",
             "items": retrieve_similar_historical_examples(
                 db,
                 query,
-                discipline=discipline,
-                profile_key=profile_key,
+                discipline=scoped_disc,
+                profile_key=eff_profile,
                 top_k=20,
                 min_score=30.0,
             ),
         }
 
     q = db.query(HistoricalExample)
-    if discipline:
-        q = q.filter(HistoricalExample.discipline == discipline)
-    if profile_key:
-        q = q.filter(HistoricalExample.profile_key == profile_key)
+    if scoped_disc:
+        q = q.filter(HistoricalExample.discipline == scoped_disc)
+    if eff_profile:
+        q = q.filter(HistoricalExample.profile_key == eff_profile)
     if source_sheet:
         q = q.filter(HistoricalExample.source_sheet == source_sheet)
     rows = q.order_by(HistoricalExample.id.desc()).limit(limit).all()
+    total_q = db.query(HistoricalExample)
+    if scoped_disc:
+        total_q = total_q.filter(HistoricalExample.discipline == scoped_disc)
     return {
         "mode": "list",
-        "total_count": db.query(HistoricalExample).count(),
+        "total_count": total_q.count(),
         "items": [
             {
                 "id": h.id,
@@ -2157,17 +2529,32 @@ def list_historical_examples(
 
 
 @router.get("/history/repetitive-groups")
-def list_repetitive_groups(rebuild: bool = False, db: Session = Depends(get_db)):
-    if rebuild:
-        return rebuild_similarity_groups(db)
-    return get_similarity_summary(db)
+def list_repetitive_groups(
+    rebuild: bool = False,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    eff_profile = None if is_admin(user) else department_to_profile(user.department)
+    groups = rebuild_similarity_groups(db, profile_key=eff_profile) if rebuild else get_similarity_summary(db, profile_key=eff_profile)
+    if not is_admin(user):
+        dept_low = (user.department or "").lower()
+        groups = [
+            g for g in groups
+            if any((d or "").lower() == dept_low for d in g.get("disciplines", []))
+        ]
+    return groups
 
 
 @router.post("/history/repetitive-groups/{group_id}/confirm")
-def confirm_repetitive_group(group_id: int, db: Session = Depends(get_db)):
+def confirm_repetitive_group(
+    group_id: int,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     grp = db.query(SimilarityGroup).filter(SimilarityGroup.id == group_id).first()
     if not grp:
         raise HTTPException(status_code=404, detail="Similarity group not found.")
+    assert_department_access(user, grp.discipline)
     grp.user_confirmed = True
     db.commit()
     return {"group_id": grp.id, "user_confirmed": True}
@@ -2177,9 +2564,14 @@ def confirm_repetitive_group(group_id: int, db: Session = Depends(get_db)):
 def get_analytics_filters(
     department: Optional[str] = Query(None),
     contract_number: Optional[str] = Query(None),
+    user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    return get_analytics_filter_options(db=db, department=department, contract_number=contract_number)
+    scoped_dept = resolve_scoped_department(user, department)
+    data = get_analytics_filter_options(db=db, department=scoped_dept, contract_number=contract_number)
+    if not is_admin(user) and isinstance(data, dict) and "departments" in data:
+        data["departments"] = [user.department]
+    return data
 
 
 @router.get("/analytics")
@@ -2201,23 +2593,36 @@ def get_analytics(
     document_id: Optional[int] = Query(None),
     document_ids: Optional[str] = Query(None),
     include_zero_categories: bool = Query(False),
+    user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    scoped_dept = resolve_scoped_department(user, department or discipline)
+    eff_profile = profile_key if is_admin(user) else department_to_profile(user.department)
     parsed_doc_ids: Optional[list[int]] = None
     if document_ids:
         try:
             parsed_doc_ids = [int(x.strip()) for x in document_ids.split(",") if x.strip()]
         except ValueError as exc:
             raise HTTPException(status_code=400, detail="Invalid document_ids parameter.") from exc
+    if not is_admin(user):
+        if document_id is not None:
+            d = db.query(Document).filter(Document.id == document_id).first()
+            if d:
+                assert_department_access(user, effective_doc_department(d))
+        if parsed_doc_ids:
+            for did in parsed_doc_ids:
+                d = db.query(Document).filter(Document.id == did).first()
+                if d:
+                    assert_department_access(user, effective_doc_department(d))
     try:
         return compute_analytics(
             db=db,
             scope=scope,
             project_id=project_id,
             contract_number=contract_number,
-            department=department,
-            discipline=discipline,
-            profile_key=profile_key,
+            department=scoped_dept,
+            discipline=scoped_dept,
+            profile_key=eff_profile,
             category_name=category_name,
             designer=designer,
             checker=checker,
@@ -2235,7 +2640,21 @@ def get_analytics(
 
 
 @router.post("/exports/preview")
-def preview_export(payload: ExportRequest, db: Session = Depends(get_db)):
+def preview_export(
+    payload: ExportRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    scoped_dept = resolve_scoped_department(user, payload.department)
+    eff_profile = payload.profile_key if is_admin(user) else department_to_profile(user.department)
+    if not is_admin(user):
+        check_ids = list(payload.document_ids or [])
+        if payload.document_id is not None:
+            check_ids.append(payload.document_id)
+        for did in check_ids:
+            d = db.query(Document).filter(Document.id == did).first()
+            if d:
+                assert_department_access(user, effective_doc_department(d))
     try:
         return preview_ucc_excel_export(
             db=db,
@@ -2243,7 +2662,7 @@ def preview_export(payload: ExportRequest, db: Session = Depends(get_db)):
             project_id=payload.project_id,
             document_id=payload.document_id,
             document_ids=payload.document_ids,
-            department=payload.department,
+            department=scoped_dept,
             date_from=payload.date_from,
             date_to=payload.date_to,
             datetime_from=payload.datetime_from,
@@ -2254,14 +2673,28 @@ def preview_export(payload: ExportRequest, db: Session = Depends(get_db)):
             include_ai_approved=payload.include_ai_approved,
             include_human_approved=payload.include_human_approved,
             tracker_overrides=payload.tracker_overrides.model_dump(exclude_none=True) if payload.tracker_overrides else None,
-            profile_key=payload.profile_key,
+            profile_key=eff_profile,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post("/exports/generate")
-def generate_export(payload: ExportRequest, db: Session = Depends(get_db)):
+def generate_export(
+    payload: ExportRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    scoped_dept = resolve_scoped_department(user, payload.department)
+    eff_profile = payload.profile_key if is_admin(user) else department_to_profile(user.department)
+    if not is_admin(user):
+        check_ids = list(payload.document_ids or [])
+        if payload.document_id is not None:
+            check_ids.append(payload.document_id)
+        for did in check_ids:
+            d = db.query(Document).filter(Document.id == did).first()
+            if d:
+                assert_department_access(user, effective_doc_department(d))
     try:
         hist = generate_ucc_excel_export(
             db=db,
@@ -2269,7 +2702,7 @@ def generate_export(payload: ExportRequest, db: Session = Depends(get_db)):
             project_id=payload.project_id,
             document_id=payload.document_id,
             document_ids=payload.document_ids,
-            department=payload.department,
+            department=scoped_dept,
             date_from=payload.date_from,
             date_to=payload.date_to,
             datetime_from=payload.datetime_from,
@@ -2280,13 +2713,16 @@ def generate_export(payload: ExportRequest, db: Session = Depends(get_db)):
             include_ai_approved=payload.include_ai_approved,
             include_human_approved=payload.include_human_approved,
             tracker_overrides=payload.tracker_overrides.model_dump(exclude_none=True) if payload.tracker_overrides else None,
-            profile_key=payload.profile_key,
+            profile_key=eff_profile,
         )
+        hist.department = scoped_dept or "All Departments"
+        db.commit()
         return {
             "id": hist.id,
             "file_name": hist.file_name,
             "export_format": hist.export_format,
             "record_count": hist.record_count,
+            "department": hist.department,
             "download_url": f"/api/exports/{hist.id}/download",
         }
     except ValueError as exc:
@@ -2296,12 +2732,16 @@ def generate_export(payload: ExportRequest, db: Session = Depends(get_db)):
 
 
 @router.get("/exports/history")
-def list_exports(db: Session = Depends(get_db)):
-    rows = db.query(ExportHistory).order_by(ExportHistory.id.desc()).limit(30).all()
+def list_exports(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    q = db.query(ExportHistory)
+    if not is_admin(user):
+        q = q.filter(ExportHistory.department == user.department)
+    rows = q.order_by(ExportHistory.id.desc()).limit(30).all()
     return [
         {
             "id": r.id,
             "project_id": r.project_id,
+            "department": r.department or "",
             "export_format": r.export_format,
             "file_name": r.file_name,
             "record_count": r.record_count,
@@ -2314,10 +2754,11 @@ def list_exports(db: Session = Depends(get_db)):
 
 
 @router.delete("/exports/{export_id}")
-def delete_export(export_id: int, db: Session = Depends(get_db)):
+def delete_export(export_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     rec = db.query(ExportHistory).filter(ExportHistory.id == export_id).first()
     if not rec:
         raise HTTPException(status_code=404, detail="Export not found.")
+    assert_department_access(user, rec.department)
     try:
         p = Path(rec.file_path)
         if p.exists():
@@ -2330,10 +2771,11 @@ def delete_export(export_id: int, db: Session = Depends(get_db)):
 
 
 @router.get("/exports/{export_id}/download")
-def download_export(export_id: int, db: Session = Depends(get_db)):
+def download_export(export_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     rec = db.query(ExportHistory).filter(ExportHistory.id == export_id).first()
     if not rec:
         raise HTTPException(status_code=404, detail="Export not found.")
+    assert_department_access(user, rec.department)
     p = Path(rec.file_path)
     if not p.exists():
         raise HTTPException(status_code=404, detail="Exported Excel file missing on disk.")
@@ -2361,7 +2803,7 @@ _DEPRECATED_MODELS = {"gemini-2.5-pro", "gemini-2.5-flash-lite"}
 
 
 @router.get("/gemini-models")
-def list_available_gemini_models():
+def list_available_gemini_models(_admin: User = Depends(require_admin)):
     cfg = get_settings(override_env=True)
     current = (cfg.gemini_model or "").strip()
     ordered = list(_DEFAULT_GEMINI_MODELS)
@@ -2404,7 +2846,7 @@ def list_available_gemini_models():
 
 
 @router.get("/settings")
-def get_all_settings(db: Session = Depends(get_db)):
+def get_all_settings(_admin: User = Depends(require_admin), db: Session = Depends(get_db)):
     cfg = get_settings(override_env=True)
     stored = {r.key: json.loads(r.value_json) for r in db.query(AppSetting).all()}
     return {
@@ -2424,7 +2866,7 @@ def get_all_settings(db: Session = Depends(get_db)):
 
 
 @router.patch("/settings")
-def update_settings(payload: SettingsUpdate, db: Session = Depends(get_db)):
+def update_settings(payload: SettingsUpdate, _admin: User = Depends(require_admin), db: Session = Depends(get_db)):
     updates = payload.model_dump(exclude_none=True)
     if "gemini_model" in updates and isinstance(updates["gemini_model"], str):
         updates["gemini_model"] = updates["gemini_model"].strip()
@@ -2438,11 +2880,11 @@ def update_settings(payload: SettingsUpdate, db: Session = Depends(get_db)):
         else:
             db.add(AppSetting(key=k, value_json=json.dumps(v)))
     db.commit()
-    return get_all_settings(db)
+    return get_all_settings(_admin=_admin, db=db)
 
 
 @router.post("/settings/cleanup-expired")
-def cleanup_expired_documents(db: Session = Depends(get_db)):
+def cleanup_expired_documents(_admin: User = Depends(require_admin), db: Session = Depends(get_db)):
     ret_row = db.query(AppSetting).filter(AppSetting.key == "retention_days").first()
     retention_days = int(json.loads(ret_row.value_json)) if ret_row else 90
     cutoff = datetime.now(timezone.utc) - timedelta(days=retention_days)

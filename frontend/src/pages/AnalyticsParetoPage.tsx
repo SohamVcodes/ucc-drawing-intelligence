@@ -11,6 +11,7 @@ import {
   YAxis,
 } from "recharts";
 import { api } from "../api/client";
+import { useAuth } from "../context/AuthContext";
 
 function toUtcIso(localDateTime: string): string | undefined {
   if (!localDateTime) return undefined;
@@ -20,7 +21,9 @@ function toUtcIso(localDateTime: string): string | undefined {
 }
 
 export const AnalyticsParetoPage: React.FC = () => {
-  const [department, setDepartment] = useState<string>("");
+  const { user, isAdmin } = useAuth();
+  const lockedDept = !isAdmin && user?.department ? user.department : "";
+  const [department, setDepartment] = useState<string>(lockedDept);
   const [contractNumber, setContractNumber] = useState<string>("");
   const [datetimeFrom, setDatetimeFrom] = useState<string>("");
   const [datetimeTo, setDatetimeTo] = useState<string>("");
@@ -120,7 +123,7 @@ export const AnalyticsParetoPage: React.FC = () => {
   }, [loadAnalytics]);
 
   const handleResetFilters = () => {
-    setDepartment("");
+    setDepartment(lockedDept);
     setContractNumber("");
     setDatetimeFrom("");
     setDatetimeTo("");
@@ -164,17 +167,24 @@ export const AnalyticsParetoPage: React.FC = () => {
           <label className="space-y-1">
             <span className="text-slate-600 font-medium">Engineering Department</span>
             <select
-              value={department}
+              value={lockedDept || department}
+              disabled={Boolean(lockedDept)}
               onChange={(e) => {
                 setDepartment(e.target.value);
                 setCategoryName("");
               }}
-              className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white"
+              className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white disabled:bg-slate-100 disabled:text-slate-700"
             >
-              <option value="">All Departments</option>
-              {filterOptions.departments.map((d) => (
-                <option key={d} value={d}>{d}</option>
-              ))}
+              {lockedDept ? (
+                <option value={lockedDept}>{lockedDept}</option>
+              ) : (
+                <>
+                  <option value="">All Departments</option>
+                  {filterOptions.departments.map((d) => (
+                    <option key={d} value={d}>{d}</option>
+                  ))}
+                </>
+              )}
             </select>
           </label>
 
