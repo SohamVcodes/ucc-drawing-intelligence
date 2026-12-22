@@ -294,10 +294,6 @@ export const ExtractionPage: React.FC<{
             )}
           </div>
         )}
-        <label className="flex items-center gap-2 text-xs text-slate-600 pt-1">
-          <input type="checkbox" checked={cloudConsent} onChange={(e) => setCloudConsent(e.target.checked)} />
-          Confirm cloud-processing consent for the selected drawing pages before sending to the configured AI provider API.
-        </label>
       </div>
 
       {/* Job History Table */}

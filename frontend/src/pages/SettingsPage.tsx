@@ -147,7 +147,6 @@ export const SettingsPage: React.FC = () => {
     setMsg("");
     setErr("");
     setSaving(true);
-    setMsg("");
     try {
       const payload: any = {
         auto_approval_threshold: settings.auto_approval_threshold,
@@ -203,7 +202,6 @@ export const SettingsPage: React.FC = () => {
       if (activeProvider === "gemini") refreshModels();
     } catch (error: any) {
       setErr(error?.message || `Failed to update ${activeMeta.envVar}.`);
-    }
     }
   };
 
