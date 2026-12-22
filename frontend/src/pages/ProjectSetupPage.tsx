@@ -148,6 +148,7 @@ export const ProjectSetupPage: React.FC<{
       {statusMsg && <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs">{statusMsg}</div>}
       {errorMsg && <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 text-xs">{errorMsg}</div>}
 
+
       {/* Two Upload Options: Single PDF vs Multiple PDFs / ZIP Package */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
         <label

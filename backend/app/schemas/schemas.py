@@ -375,12 +375,17 @@ class CorrectiveActionUpdate(BaseModel):
 
 class SettingsUpdate(BaseModel):
     gemini_api_key: Optional[str] = None
+    openai_api_key: Optional[str] = None
+    anthropic_api_key: Optional[str] = None
+    custom_api_key: Optional[str] = None
     auto_approval_threshold: Optional[float] = None
     discipline_thresholds: Optional[dict[str, float]] = None
     ai_provider: Optional[str] = None
     gemini_model: Optional[str] = None
-    ollama_base_url: Optional[str] = None
-    ollama_model: Optional[str] = None
+    openai_model: Optional[str] = None
+    anthropic_model: Optional[str] = None
+    custom_api_base_url: Optional[str] = None
+    custom_api_model: Optional[str] = None
     scope_options: Optional[list[str]] = None
     confidence_weights: Optional[dict[str, float]] = None
     cloud_consent_required: Optional[bool] = None

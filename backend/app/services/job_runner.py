@@ -15,9 +15,10 @@ from typing import Optional
 from rapidfuzz import fuzz
 from sqlalchemy.orm import Session
 
+from backend.app.ai.anthropic_provider import AnthropicProvider
 from backend.app.ai.base import AIAuthError, AIProvider, AIProviderError, AIRateLimitError, ProviderCallResult
 from backend.app.ai.gemini_provider import GeminiProvider
-from backend.app.ai.ollama_provider import OllamaGemmaProvider
+from backend.app.ai.openai_compatible_provider import OpenAICompatibleProvider
 from backend.app.ai.prompts import build_drawing_analysis_prompt
 from backend.app.core.database import SessionLocal
 from backend.app.models.db_models import (
@@ -79,9 +80,24 @@ def _get_setting(db: Session, key: str, default):
         return default
 
 
-def _build_provider(provider_name: str, model_name: Optional[str]) -> AIProvider:
-    if provider_name == "ollama":
-        return OllamaGemmaProvider(default_model=model_name)
+def _build_provider(provider_name: str, model_name: Optional[str], db: Optional[Session] = None) -> AIProvider:
+    normalized = (provider_name or "gemini").strip().lower()
+    if normalized == "openai":
+        return OpenAICompatibleProvider(provider_name="openai", default_model=model_name)
+    if normalized == "anthropic":
+        return AnthropicProvider(default_model=model_name)
+    if normalized == "openai_compatible":
+        custom_base_url = None
+        custom_model = model_name
+        if db is not None:
+            custom_base_url = _get_setting(db, "custom_api_base_url", None)
+            if not custom_model:
+                custom_model = _get_setting(db, "custom_api_model", None)
+        return OpenAICompatibleProvider(
+            provider_name="openai_compatible",
+            base_url=custom_base_url,
+            default_model=custom_model,
+        )
     return GeminiProvider(default_model=model_name)
 
 
@@ -698,7 +714,7 @@ def run_extraction_job(job_uid: str, dpi: int = 0, pages_subset: Optional[list[i
         pages_meta_list = inspect_document_pages(Path(doc.stored_path), doc.file_ext)
         meta_by_num = {m.page_number: m for m in pages_meta_list}
 
-        provider = _build_provider(job.provider, job.model_name)
+        provider = _build_provider(job.provider, job.model_name, db=db)
         target_pages = pages_subset or list(range(job.page_start, job.page_end + 1))
 
         stats = json.loads(job.stats_json or "{}")

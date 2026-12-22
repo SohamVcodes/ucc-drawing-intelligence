@@ -1058,19 +1058,39 @@ def start_extraction_job(
 
     cfg = get_settings(override_env=True)
     provider_setting = db.query(AppSetting).filter(AppSetting.key == "ai_provider").first()
-    active_provider = payload.provider or (json.loads(provider_setting.value_json) if provider_setting else cfg.ai_provider)
+    active_provider = (
+        payload.provider
+        or (json.loads(provider_setting.value_json) if provider_setting else cfg.ai_provider)
+        or "gemini"
+    ).strip().lower()
+    if active_provider not in {"gemini", "openai", "anthropic", "openai_compatible"}:
+        active_provider = "gemini"
 
-    if active_provider == "gemini" and consent_required and not (payload.cloud_consent_confirmed or doc.cloud_consent_confirmed):
+    if consent_required and not (payload.cloud_consent_confirmed or doc.cloud_consent_confirmed):
         raise HTTPException(
             status_code=400,
-            detail="Explicit cloud-processing confirmation is required before sending drawings to the Gemini API.",
+            detail="Explicit cloud-processing confirmation is required before sending drawings to the configured AI provider API.",
         )
     if payload.cloud_consent_confirmed:
         doc.cloud_consent_confirmed = True
 
-    model_setting = db.query(AppSetting).filter(AppSetting.key == "gemini_model").first()
-    default_model = json.loads(model_setting.value_json) if model_setting else cfg.gemini_model
-    active_model = payload.model_name or (cfg.ollama_model if active_provider == "ollama" else default_model)
+    stored_settings = {r.key: json.loads(r.value_json) for r in db.query(AppSetting).all()}
+    if payload.model_name:
+        active_model = payload.model_name.strip()
+    elif active_provider == "openai":
+        active_model = str(stored_settings.get("openai_model", cfg.openai_model)).strip()
+    elif active_provider == "anthropic":
+        active_model = str(stored_settings.get("anthropic_model", cfg.anthropic_model)).strip()
+    elif active_provider == "openai_compatible":
+        active_base_url = str(stored_settings.get("custom_api_base_url", cfg.custom_api_base_url)).strip()
+        active_model = str(stored_settings.get("custom_api_model", cfg.custom_api_model)).strip()
+        if not active_base_url or not active_model:
+            raise HTTPException(
+                status_code=400,
+                detail="Configure both Custom API Base URL and Model in Settings before running extraction.",
+            )
+    else:
+        active_model = str(stored_settings.get("gemini_model", cfg.gemini_model)).strip()
 
     active_existing = (
         db.query(ProcessingJob)
@@ -2845,17 +2865,38 @@ def list_available_gemini_models(_admin: User = Depends(require_admin)):
     return {"models": ordered, "live_fetched": live_fetched}
 
 
+_SUPPORTED_AI_PROVIDERS = {"gemini", "openai", "anthropic", "openai_compatible"}
+
+_API_KEY_FIELD_TO_ENV = {
+    "gemini_api_key": "GEMINI_API_KEY",
+    "openai_api_key": "OPENAI_API_KEY",
+    "anthropic_api_key": "ANTHROPIC_API_KEY",
+    "custom_api_key": "CUSTOM_API_KEY",
+}
+
+
 @router.get("/settings")
 def get_all_settings(_admin: User = Depends(require_admin), db: Session = Depends(get_db)):
     cfg = get_settings(override_env=True)
     stored = {r.key: json.loads(r.value_json) for r in db.query(AppSetting).all()}
+    active_provider = str(stored.get("ai_provider", cfg.ai_provider)).strip().lower()
+    if active_provider not in _SUPPORTED_AI_PROVIDERS:
+        active_provider = "gemini"
     return {
         "api_key_configured": is_api_key_configured(cfg.gemini_api_key),
         "api_key_masked": mask_api_key(cfg.gemini_api_key),
-        "ai_provider": stored.get("ai_provider", cfg.ai_provider),
+        "openai_api_key_configured": is_api_key_configured(cfg.openai_api_key),
+        "openai_api_key_masked": mask_api_key(cfg.openai_api_key),
+        "anthropic_api_key_configured": is_api_key_configured(cfg.anthropic_api_key),
+        "anthropic_api_key_masked": mask_api_key(cfg.anthropic_api_key),
+        "custom_api_key_configured": is_api_key_configured(cfg.custom_api_key),
+        "custom_api_key_masked": mask_api_key(cfg.custom_api_key),
+        "ai_provider": active_provider,
         "gemini_model": str(stored.get("gemini_model", cfg.gemini_model)).strip(),
-        "ollama_base_url": stored.get("ollama_base_url", cfg.ollama_base_url),
-        "ollama_model": stored.get("ollama_model", cfg.ollama_model),
+        "openai_model": str(stored.get("openai_model", cfg.openai_model)).strip(),
+        "anthropic_model": str(stored.get("anthropic_model", cfg.anthropic_model)).strip(),
+        "custom_api_base_url": str(stored.get("custom_api_base_url", cfg.custom_api_base_url)).strip(),
+        "custom_api_model": str(stored.get("custom_api_model", cfg.custom_api_model)).strip(),
         "auto_approval_threshold": stored.get("auto_approval_threshold", cfg.default_auto_approval_threshold),
         "discipline_thresholds": stored.get("discipline_thresholds", {}),
         "confidence_weights": stored.get("confidence_weights", {}),
@@ -2868,11 +2909,21 @@ def get_all_settings(_admin: User = Depends(require_admin), db: Session = Depend
 @router.patch("/settings")
 def update_settings(payload: SettingsUpdate, _admin: User = Depends(require_admin), db: Session = Depends(get_db)):
     updates = payload.model_dump(exclude_none=True)
-    if "gemini_model" in updates and isinstance(updates["gemini_model"], str):
-        updates["gemini_model"] = updates["gemini_model"].strip()
-    new_key = updates.pop("gemini_api_key", None)
-    if isinstance(new_key, str) and new_key.strip():
-        update_env_api_key(new_key)
+    if "ai_provider" in updates and isinstance(updates["ai_provider"], str):
+        prov = updates["ai_provider"].strip().lower()
+        if prov not in _SUPPORTED_AI_PROVIDERS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported AI provider '{prov}'. Expected one of: {', '.join(sorted(_SUPPORTED_AI_PROVIDERS))}.",
+            )
+        updates["ai_provider"] = prov
+    for str_field in ("gemini_model", "openai_model", "anthropic_model", "custom_api_base_url", "custom_api_model"):
+        if str_field in updates and isinstance(updates[str_field], str):
+            updates[str_field] = updates[str_field].strip()
+    for field_name, env_var in _API_KEY_FIELD_TO_ENV.items():
+        new_key = updates.pop(field_name, None)
+        if isinstance(new_key, str) and new_key.strip():
+            update_env_api_key(new_key, env_var=env_var)
     for k, v in updates.items():
         row = db.query(AppSetting).filter(AppSetting.key == k).first()
         if row:

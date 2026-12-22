@@ -239,10 +239,18 @@ export interface ExtractionJob {
 export interface AppSettings {
   api_key_configured: boolean;
   api_key_masked: string;
-  ai_provider: string;
+  openai_api_key_configured: boolean;
+  openai_api_key_masked: string;
+  anthropic_api_key_configured: boolean;
+  anthropic_api_key_masked: string;
+  custom_api_key_configured: boolean;
+  custom_api_key_masked: string;
+  ai_provider: "gemini" | "openai" | "anthropic" | "openai_compatible" | string;
   gemini_model: string;
-  ollama_base_url: string;
-  ollama_model: string;
+  openai_model: string;
+  anthropic_model: string;
+  custom_api_base_url: string;
+  custom_api_model: string;
   auto_approval_threshold: number;
   discipline_thresholds: Record<string, number>;
   confidence_weights: Record<string, number>;

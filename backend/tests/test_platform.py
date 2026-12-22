@@ -19,10 +19,12 @@ from google.genai import errors as genai_errors
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
+from backend.app.ai.anthropic_provider import AnthropicProvider
 from backend.app.ai.base import AIAuthError, AIRateLimitError, ProviderCallResult
 from backend.app.ai.gemini_provider import GeminiProvider
-from backend.app.ai.ollama_provider import OllamaGemmaProvider
 from backend.app.core.auth import get_current_user, hash_secret
+
+from backend.app.ai.openai_compatible_provider import OpenAICompatibleProvider
 from backend.app.core.config import (
     BASE_DIR,
     GPD_TEMPLATE_PATH,
@@ -264,7 +266,7 @@ def test_confidence_scoring_and_mandatory_safety_gates():
     assert res_title.approval_status == "Rejected"
 
 
-def test_ai_providers_gemini_and_ollama_abstraction(tmp_path):
+def test_ai_providers_multi_provider_abstraction(tmp_path):
     img = tmp_path / "dummy.png"
     img.write_bytes(b"\x89PNG\r\n\x1a\n")
 
@@ -329,7 +331,13 @@ def test_ai_providers_gemini_and_ollama_abstraction(tmp_path):
     cfg_25 = _build_gemini_config("gemini-2.5-flash", include_thinking=True)
     assert cfg_25.thinking_config is not None
 
-    # Mocked Ollama Gemma 4 structured response
+    # OpenAI missing key -> AIAuthError
+    with pytest.raises(AIAuthError):
+        OpenAICompatibleProvider(provider_name="openai", api_key="", default_model="gpt-4o").analyze_drawing_page(
+            img, "test"
+        )
+
+    # Mocked OpenAI structured JSON response
     sample_resp = AIPageAnalysisResponse(
         detected_discipline="Pipe Support Engineering",
         discipline_confidence=92.0,
@@ -337,18 +345,81 @@ def test_ai_providers_gemini_and_ollama_abstraction(tmp_path):
         drawing_title="PIPE SUPPORT DETAIL",
         candidates=[],
     )
-    mock_http_resp = MagicMock()
-    mock_http_resp.json.return_value = {
-        "message": {"content": sample_resp.model_dump_json()},
-        "prompt_eval_count": 100,
-        "eval_count": 50,
+    mock_oai_resp = MagicMock()
+    mock_oai_resp.status_code = 200
+    mock_oai_resp.text = ""
+    mock_oai_resp.json.return_value = {
+        "model": "gpt-4o",
+        "choices": [{"message": {"content": sample_resp.model_dump_json()}}],
+        "usage": {"prompt_tokens": 120, "completion_tokens": 60},
     }
-    mock_http_client = MagicMock()
-    mock_http_client.__enter__.return_value.post.return_value = mock_http_resp
-    with patch("backend.app.ai.ollama_provider.httpx.Client", return_value=mock_http_client):
-        res = OllamaGemmaProvider().analyze_drawing_page(img, "test")
-        assert res.provider_name == "ollama"
-        assert res.parsed.drawing_number == "SD-1001"
+    mock_oai_client = MagicMock()
+    mock_oai_client.__enter__.return_value.post.return_value = mock_oai_resp
+    with patch("backend.app.ai.openai_compatible_provider.httpx.Client", return_value=mock_oai_client):
+        res_oai = OpenAICompatibleProvider(
+            provider_name="openai", api_key="sk-test-123456", default_model="gpt-4o"
+        ).analyze_drawing_page(img, "test")
+        assert res_oai.provider_name == "openai"
+        assert res_oai.parsed.drawing_number == "SD-1001"
+        assert res_oai.estimated_cost_usd > 0
+
+    # Mocked Custom OpenAI-compatible provider (with fenced JSON & custom base URL)
+    mock_custom_resp = MagicMock()
+    mock_custom_resp.status_code = 200
+    mock_custom_resp.text = ""
+    mock_custom_resp.json.return_value = {
+        "model": "qwen/qwen2.5-vl-72b-instruct",
+        "choices": [{"message": {"content": f"```json\n{sample_resp.model_dump_json()}\n```"}}],
+        "usage": {"prompt_tokens": 80, "completion_tokens": 40},
+    }
+    mock_custom_client = MagicMock()
+    mock_custom_client.__enter__.return_value.post.return_value = mock_custom_resp
+    with patch("backend.app.ai.openai_compatible_provider.httpx.Client", return_value=mock_custom_client):
+        res_custom = OpenAICompatibleProvider(
+            provider_name="openai_compatible",
+            api_key="or-test-key",
+            base_url="https://openrouter.ai/api/v1",
+            default_model="qwen/qwen2.5-vl-72b-instruct",
+        ).analyze_drawing_page(img, "test")
+        assert res_custom.provider_name == "openai_compatible"
+        assert res_custom.parsed.drawing_number == "SD-1001"
+        posted_url = mock_custom_client.__enter__.return_value.post.call_args[0][0]
+        assert posted_url == "https://openrouter.ai/api/v1/chat/completions"
+
+    # Mocked OpenAI 429 -> AIRateLimitError
+    mock_429_resp = MagicMock()
+    mock_429_resp.status_code = 429
+    mock_429_resp.text = "rate limit"
+    mock_429_client = MagicMock()
+    mock_429_client.__enter__.return_value.post.return_value = mock_429_resp
+    with patch("backend.app.ai.openai_compatible_provider.httpx.Client", return_value=mock_429_client):
+        with pytest.raises(AIRateLimitError):
+            OpenAICompatibleProvider(
+                provider_name="openai", api_key="sk-test-123456", default_model="gpt-4o"
+            ).analyze_drawing_page(img, "test")
+
+    # Anthropic missing key -> AIAuthError
+    with pytest.raises(AIAuthError):
+        AnthropicProvider(api_key="", default_model="claude-sonnet-4-20250514").analyze_drawing_page(img, "test")
+
+    # Mocked Anthropic structured JSON response
+    mock_ant_resp = MagicMock()
+    mock_ant_resp.status_code = 200
+    mock_ant_resp.text = ""
+    mock_ant_resp.json.return_value = {
+        "model": "claude-sonnet-4-20250514",
+        "content": [{"type": "text", "text": sample_resp.model_dump_json()}],
+        "usage": {"input_tokens": 100, "output_tokens": 50},
+    }
+    mock_ant_client = MagicMock()
+    mock_ant_client.__enter__.return_value.post.return_value = mock_ant_resp
+    with patch("backend.app.ai.anthropic_provider.httpx.Client", return_value=mock_ant_client):
+        res_ant = AnthropicProvider(
+            api_key="sk-ant-test-123456", default_model="claude-sonnet-4-20250514"
+        ).analyze_drawing_page(img, "test")
+        assert res_ant.provider_name == "anthropic"
+        assert res_ant.parsed.drawing_number == "SD-1001"
+        assert res_ant.estimated_cost_usd > 0
 
 
 def test_historical_workbook_import_and_feedback_memory(temp_db):

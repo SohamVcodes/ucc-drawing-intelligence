@@ -454,8 +454,10 @@ def seed_database(db: Session) -> None:
         "retention_days": 90,
         "ai_provider": settings.ai_provider,
         "gemini_model": settings.gemini_model,
-        "ollama_base_url": settings.ollama_base_url,
-        "ollama_model": settings.ollama_model,
+        "openai_model": settings.openai_model,
+        "anthropic_model": settings.anthropic_model,
+        "custom_api_base_url": settings.custom_api_base_url,
+        "custom_api_model": settings.custom_api_model,
         "colour_classification_enabled": True,
     }
     for k, val in defaults.items():
