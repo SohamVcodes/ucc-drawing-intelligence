@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { AlertCircle, Building2, Lock, Mail, ShieldCheck, User, UserPlus } from "lucide-react";
 import { api } from "../api/client";
+import { PasswordInput } from "../components/PasswordInput";
 import { AuthUser, UCC_DEPARTMENTS } from "../types";
 
 interface AuthPageProps {
@@ -191,18 +192,15 @@ export const AuthPage: React.FC<AuthPageProps> = ({ onAuthenticated }) => {
 
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">Password</label>
-              <div className="relative">
-                <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
-                <input
-                  type="password"
-                  required
-                  minLength={mode === "login" ? 1 : 8}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder={mode === "login" ? "Enter your password" : "Minimum 8 characters"}
-                  className="w-full pl-9 pr-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
-                />
-              </div>
+              <PasswordInput
+                required
+                minLength={mode === "login" ? 1 : 8}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder={mode === "login" ? "Enter your password" : "Minimum 8 characters"}
+                leftIcon={<Lock className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />}
+                className="w-full pl-9 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+              />
             </div>
 
             {mode === "signup" && (

@@ -10,6 +10,7 @@ import {
   Users,
 } from "lucide-react";
 import { api } from "../api/client";
+import { PasswordInput } from "../components/PasswordInput";
 import { useAuth } from "../context/AuthContext";
 import { AuthUser, UCC_DEPARTMENTS } from "../types";
 
@@ -182,9 +183,8 @@ export const AdminUsersPage: React.FC = () => {
           </div>
           <div>
             <label className="block text-[11px] text-slate-600 mb-1">Password</label>
-            <input
+            <PasswordInput
               required
-              type="password"
               minLength={8}
               value={newPassword}
               onChange={(e) => setNewPassword(e.target.value)}
