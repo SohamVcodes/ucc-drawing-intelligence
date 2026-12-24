@@ -144,8 +144,8 @@ export const AuthPage: React.FC<AuthPageProps> = ({ onAuthenticated }) => {
 
           {mode === "bootstrap" && (
             <div className="mb-4 rounded-lg border border-blue-200 bg-blue-50 px-3.5 py-2.5 text-xs text-blue-900">
-              No administrator exists yet. Create the initial <strong>Admin</strong> account to manage all 7 departments,
-              configure join codes, and control settings. This one-time setup locks automatically afterward.
+              No administrator exists yet. Create the initial <strong>Admin</strong> account to manage all 7 departments
+              and control settings. This one-time setup locks automatically afterward.
             </div>
           )}
 
