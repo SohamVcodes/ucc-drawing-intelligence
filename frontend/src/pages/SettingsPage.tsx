@@ -594,7 +594,7 @@ export const SettingsPage: React.FC = () => {
           <div className="px-4 pb-4 pt-2 border-t border-slate-200 bg-rose-50/40 space-y-3">
             <p className="text-slate-600">
               Updates the Admin account name, email, and password and signs out all Admin sessions.{" "}
-              <strong>Registered employees, department join codes, uploaded drawings, and counts are preserved.</strong>
+              <strong>Registered employees, uploaded drawings, and counts are preserved.</strong>
             </p>
             {resetErr && (
               <div className="p-2.5 rounded-lg bg-rose-100 border border-rose-300 text-rose-800">{resetErr}</div>
