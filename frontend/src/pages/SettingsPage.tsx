@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { ChevronDown, ChevronRight, Eye, EyeOff, KeyRound, RefreshCw, Save, ShieldAlert } from "lucide-react";
 import { api } from "../api/client";
+import { PasswordInput } from "../components/PasswordInput";
 import { useAuth } from "../context/AuthContext";
 import { AppSettings } from "../types";
 
@@ -601,8 +602,7 @@ export const SettingsPage: React.FC = () => {
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               <label className="space-y-1">
                 <span className="text-slate-700 font-medium">Current Admin Password</span>
-                <input
-                  type="password"
+                <PasswordInput
                   value={resetForm.current_password}
                   onChange={(e) => setResetForm({ ...resetForm, current_password: e.target.value })}
                   className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white"
@@ -630,8 +630,7 @@ export const SettingsPage: React.FC = () => {
               </label>
               <label className="space-y-1">
                 <span className="text-slate-700 font-medium">New Admin Password (min 8 chars)</span>
-                <input
-                  type="password"
+                <PasswordInput
                   value={resetForm.new_password}
                   onChange={(e) => setResetForm({ ...resetForm, new_password: e.target.value })}
                   className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white"
@@ -639,8 +638,7 @@ export const SettingsPage: React.FC = () => {
               </label>
               <label className="space-y-1">
                 <span className="text-slate-700 font-medium">Confirm New Password</span>
-                <input
-                  type="password"
+                <PasswordInput
                   value={resetForm.confirm_password}
                   onChange={(e) => setResetForm({ ...resetForm, confirm_password: e.target.value })}
                   className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white"
